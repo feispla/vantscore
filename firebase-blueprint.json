@@ -1,0 +1,409 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Perfil privado y progreso de integración Unity/Firebase de un usuario autenticado de Vants.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID del propietario del documento.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Nombre visible del jugador o desarrollador.",
+          "minLength": 1,
+          "maxLength": 48
+        },
+        "platform": {
+          "type": "string",
+          "description": "Plataforma activa desde donde sincronizó el usuario.",
+          "enum": ["web", "android", "ios"]
+        },
+        "checkedItems": {
+          "type": "array",
+          "description": "Identificadores completados de la lista de verificación de Unity (máximo 30 elementos)."
+        },
+        "completedSteps": {
+          "type": "array",
+          "description": "Identificadores completados de la guía AI Logic (máximo 20 elementos)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca de tiempo del servidor al crear el perfil (inmutable)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Última marca de tiempo del servidor al actualizar el perfil."
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "platform",
+        "checkedItems",
+        "completedSteps",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LeaderboardEntry": {
+      "title": "LeaderboardEntry",
+      "description": "Registro público de puntuación por usuario autenticado en Vants.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID del propietario del puntaje.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Nombre visible mostrado en la tabla de posiciones.",
+          "minLength": 1,
+          "maxLength": 48
+        },
+        "score": {
+          "type": "integer",
+          "description": "Puntaje acumulado validado en rango [0, 1000000]."
+        },
+        "visibility": {
+          "type": "string",
+          "description": "Visibilidad explícita de la entrada para consultas seguras.",
+          "enum": ["public"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca de tiempo del servidor al crear el registro (inmutable)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Última marca de tiempo del servidor al actualizar el puntaje."
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "score",
+        "visibility",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AiTask": {
+      "title": "AiTask",
+      "description": "Registro de ejecución del VantsOrchestrator con flujo obligatorio Human-in-the-Loop.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID del operador propietario de la tarea.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "organizationId": {
+          "type": "string",
+          "description": "Identificador de la organización de esports.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "userRole": {
+          "type": "string",
+          "description": "Rol operativo que originó la solicitud.",
+          "enum": [
+            "head_coach",
+            "cmo",
+            "community_manager",
+            "automated_tournament_system",
+            "esports_director",
+            "platform_architect"
+          ]
+        },
+        "prompt": {
+          "type": "string",
+          "description": "Orden operativa enviada al orquestador.",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "targetAgent": {
+          "type": "string",
+          "description": "Dominio asignado por VantsOrchestrator.",
+          "enum": [
+            "scouting",
+            "sponsorship",
+            "community",
+            "tactics",
+            "platform_ops",
+            "competitive_intel"
+          ]
+        },
+        "priority": {
+          "type": "integer",
+          "description": "Prioridad asignada del 1 al 5."
+        },
+        "reasoning": {
+          "type": "string",
+          "description": "Motivo técnico de la clasificación.",
+          "minLength": 1,
+          "maxLength": 600
+        },
+        "status": {
+          "type": "string",
+          "description": "Estado Human-in-the-Loop (inicia en pending_approval y bloquea al aprobar/rechazar).",
+          "enum": ["pending_approval", "approved", "rejected"]
+        },
+        "toolName": {
+          "type": "string",
+          "description": "Herramienta exclusiva invocada por el agente especialista.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "toolSummary": {
+          "type": "string",
+          "description": "Resumen legible del resultado de la herramienta ejecutada.",
+          "minLength": 1,
+          "maxLength": 1500
+        },
+        "responseText": {
+          "type": "string",
+          "description": "Respuesta ejecutiva generada por el agente especialista.",
+          "minLength": 1,
+          "maxLength": 6000
+        },
+        "engineMode": {
+          "type": "string",
+          "description": "Motor utilizado para ejecutar la orquestación.",
+          "enum": ["server_gateway", "firebase_ai_logic"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca de tiempo del servidor al crear la tarea (inmutable)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Última marca de tiempo del servidor al actualizar la tarea."
+        }
+      },
+      "required": [
+        "ownerUid",
+        "organizationId",
+        "userRole",
+        "prompt",
+        "targetAgent",
+        "priority",
+        "reasoning",
+        "status",
+        "toolName",
+        "toolSummary",
+        "responseText",
+        "engineMode",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ScoutingReportRecord": {
+      "title": "ScoutingReportRecord",
+      "description": "Reporte estructurado de ScoutAgent persistido para revisión y aprobación humana.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID del operador propietario.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "taskId": {
+          "type": "string",
+          "description": "ID del documento en ai_tasks que originó este reporte.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "playerTag": {
+          "type": "string",
+          "description": "Etiqueta competitiva del jugador (ej. ViperX#LATAM).",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "gameTitle": {
+          "type": "string",
+          "description": "Título competitivo evaluado.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "region": {
+          "type": "string",
+          "description": "Región competitiva del jugador.",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "performanceScore": {
+          "type": "number",
+          "description": "Puntaje de rendimiento normalizado en rango [0, 100]."
+        },
+        "strengths": {
+          "type": "array",
+          "description": "Fortalezas competitivas detectadas (máximo 10 elementos)."
+        },
+        "riskFactors": {
+          "type": "array",
+          "description": "Factores de riesgo identificados (máximo 10 elementos)."
+        },
+        "recommendation": {
+          "type": "string",
+          "description": "Recomendación deportiva para revisión humana.",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "status": {
+          "type": "string",
+          "description": "Estado Human-in-the-Loop del reporte de scouting.",
+          "enum": ["pending_approval", "approved", "rejected"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca de tiempo del servidor al crear el reporte (inmutable)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Última marca de tiempo del servidor al actualizar el reporte."
+        }
+      },
+      "required": [
+        "ownerUid",
+        "taskId",
+        "playerTag",
+        "gameTitle",
+        "region",
+        "performanceScore",
+        "strengths",
+        "riskFactors",
+        "recommendation",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MatchEventRecord": {
+      "title": "MatchEventRecord",
+      "description": "Evento de webhook de torneo (Riot, Steam, Faceit, Twitch/YouTube, Discord) ingerido en Capa 1.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID del operador propietario.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "provider": {
+          "type": "string",
+          "description": "Fuente externa del evento de torneo.",
+          "enum": ["riot", "steam", "faceit", "twitch", "youtube", "discord"]
+        },
+        "gameTitle": {
+          "type": "string",
+          "description": "Título del juego.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "tournament": {
+          "type": "string",
+          "description": "Nombre del torneo o liga.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "region": {
+          "type": "string",
+          "description": "Región del evento.",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "mvpTag": {
+          "type": "string",
+          "description": "Jugador clave destacado del encuentro.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "score": {
+          "type": "string",
+          "description": "Marcador final del encuentro.",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "status": {
+          "type": "string",
+          "description": "Estado de procesamiento del evento.",
+          "enum": ["ingested", "processed"]
+        },
+        "linkedTaskId": {
+          "type": "string",
+          "description": "ID de la tarea generada en ai_tasks.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca de tiempo del servidor al ingerir el evento (inmutable)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Última marca de tiempo del servidor al actualizar el evento."
+        }
+      },
+      "required": [
+        "ownerUid",
+        "provider",
+        "gameTitle",
+        "tournament",
+        "region",
+        "mvpTag",
+        "score",
+        "status",
+        "linkedTaskId",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Documento privado de perfil por usuario (aislado estrictamente a request.auth.uid == uid, sin consultas list)."
+    },
+    "/leaderboard/{uid}": {
+      "schema": { "$ref": "#/entities/LeaderboardEntry" },
+      "description": "Entrada de clasificación pública por usuario autenticado."
+    },
+    "/ai_tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/AiTask" },
+      "description": "Historial de tareas multi-agente del VantsOrchestrator aisladas por ownerUid con estado inicial pending_approval y bloqueo terminal."
+    },
+    "/scouting_reports/{reportId}": {
+      "schema": { "$ref": "#/entities/ScoutingReportRecord" },
+      "description": "Reportes estructurados de ScoutAgent aislados por ownerUid con revisión Human-in-the-Loop y bloqueo terminal."
+    },
+    "/match_events/{eventId}": {
+      "schema": { "$ref": "#/entities/MatchEventRecord" },
+      "description": "Eventos de webhooks de torneos (Riot, Steam, Faceit, Twitch/YouTube, Discord) aislados por ownerUid."
+    }
+  }
+}

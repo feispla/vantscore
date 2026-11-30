@@ -1,0 +1,6 @@
+{
+  "name": "Firebase AI Logic Studio",
+  "description": "Guía interactiva, generador de código SDK y laboratorio en vivo para Firebase AI Logic en Web (Gemini Developer API y Vertex AI).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

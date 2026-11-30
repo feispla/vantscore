@@ -1,0 +1,1060 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  getMultiFactorResolver,
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut,
+  type MultiFactorError,
+  type MultiFactorResolver,
+  type User,
+} from 'firebase/auth';
+import {
+  collection,
+  doc,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  updateDoc,
+  where,
+  writeBatch,
+  type Timestamp,
+} from 'firebase/firestore';
+import {
+  Crosshair,
+  Globe,
+  Layers,
+  ListChecks,
+  LogIn,
+  LogOut,
+  Menu,
+  Plus,
+  Radio,
+  Shield,
+  Terminal,
+  Trophy,
+  X,
+} from 'lucide-react';
+import {
+  auth,
+  db,
+  firebaseConfig,
+  googleProvider,
+  handleFirestoreError,
+  OperationType,
+} from './firebase';
+import {
+  assessRecaptchaTokenOnServer,
+  ensureVantsAppCheck,
+  executeRecaptchaAction,
+  executeRecaptchaLoginCheck,
+  vantsFirebaseAiOrchestrator,
+} from './services/vantsFirebaseAi';
+import type {
+  AiTaskRecord,
+  ApprovalStatus,
+  EngineMode,
+  MatchEventProvider,
+  MatchEventRecord,
+  ScoutingReportRecord,
+  TaskRequest,
+  VantsExecutionResult,
+} from './types/vantsCore';
+import {
+  buildAiTaskFirestorePayload,
+  buildFirestoreSafeId,
+  buildMatchEventFirestorePayload,
+  buildScoutingReportFirestorePayload,
+  VANTS_SEED_EVENTS,
+  VANTS_SEED_REPORTS,
+  VANTS_SEED_TASKS,
+} from './utils/vantsCoreEngine';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { VantsApprovalQueue } from './components/vants/VantsApprovalQueue';
+import { VantsArchitectureView } from './components/vants/VantsArchitectureView';
+import { VantsCommandCenter } from './components/vants/VantsCommandCenter';
+import { VantsCompetitiveHubView } from './components/vants/VantsCompetitiveHubView';
+import { VantsMatchEventsView } from './components/vants/VantsMatchEventsView';
+import { VantsMfaChallengeModal } from './components/vants/VantsMfaChallengeModal';
+import { VantsOmniPlatformView } from './components/vants/VantsOmniPlatformView';
+import { VantsScoutingReportsView } from './components/vants/VantsScoutingReportsView';
+import { isMultiFactorAuthError, mapFirebaseMfaError } from './utils/mfaHelpers';
+
+type NavTab =
+  | 'command'
+  | 'approvals'
+  | 'scouting'
+  | 'events'
+  | 'platforms'
+  | 'competitive'
+  | 'architecture';
+
+interface NavItem {
+  id: NavTab;
+  label: string;
+  sectionTitle: string;
+}
+
+const NAV_ITEMS: NavItem[] = [
+  { id: 'command', label: 'Centro de mando', sectionTitle: 'Centro de mando · VantsOrchestrator' },
+  { id: 'approvals', label: 'Cola de aprobaciones', sectionTitle: 'Cola Human-in-the-Loop' },
+  { id: 'scouting', label: 'Scouting Reports', sectionTitle: 'Scouting Reports · ScoutAgent' },
+  { id: 'events', label: 'Eventos y Webhooks', sectionTitle: 'Capa 1 · Ingesta y Webhooks' },
+  {
+    id: 'platforms',
+    label: 'Web · Android · Desktop',
+    sectionTitle: 'Ecosistema Multiplataforma · Web, Android y Escritorio',
+  },
+  {
+    id: 'competitive',
+    label: 'Ventaja competitiva',
+    sectionTitle: 'Inteligencia de Industria · Gaming y Esports',
+  },
+  { id: 'architecture', label: 'Arquitectura y App Check', sectionTitle: 'Arquitectura Firebase Native' },
+];
+
+function formatTimestampLabel(ts: unknown): string {
+  if (ts && typeof ts === 'object' && 'toDate' in ts && typeof (ts as Timestamp).toDate === 'function') {
+    const date = (ts as Timestamp).toDate();
+    return date.toLocaleTimeString('es-419', { hour: '2-digit', minute: '2-digit' });
+  }
+  return 'Ahora';
+}
+
+function getTimestampMillis(ts: unknown): number {
+  if (ts && typeof ts === 'object' && 'toMillis' in ts && typeof (ts as Timestamp).toMillis === 'function') {
+    return (ts as Timestamp).toMillis();
+  }
+  return Date.now();
+}
+
+function summarizeToolTrace(execution: VantsExecutionResult): {
+  toolName: string;
+  toolSummary: string;
+} {
+  const first = execution.toolTrace[0];
+  if (!first) {
+    return {
+      toolName: 'none',
+      toolSummary: `Ejecutado por ${execution.agentName} en ${execution.elapsedMs} ms.`,
+    };
+  }
+  if (first.name === 'fetchPlayerTelemetry' && execution.scoutingReport) {
+    return {
+      toolName: 'fetchPlayerTelemetry',
+      toolSummary: `${execution.scoutingReport.playerTag} · ${execution.scoutingReport.gameTitle} (${execution.scoutingReport.region}) · Score ${execution.scoutingReport.performanceScore}/100`,
+    };
+  }
+  if (first.name === 'calculateSponsorRoi' && execution.sponsorRoi) {
+    const r = execution.sponsorRoi;
+    return {
+      toolName: 'calculateSponsorRoi',
+      toolSummary: `${r.brandName} · ${r.exposureBlocks30s} bloques de 30s · ${r.equivalentImpressions.toLocaleString('en-US')} impresiones equiv. · EMV $${r.estimatedMediaValueUsd.toLocaleString('en-US', { minimumFractionDigits: 2 })} USD`,
+    };
+  }
+  if (first.name === 'publishDiscordAlert' && execution.discordAlert) {
+    const a = execution.discordAlert;
+    return {
+      toolName: 'publishDiscordAlert',
+      toolSummary: `#${a.channel} (${a.status}) · ${a.payloadPreview}`,
+    };
+  }
+  if (first.name === 'simulateMatchupPlan' && execution.tacticalPlan) {
+    const t = execution.tacticalPlan;
+    return {
+      toolName: 'simulateMatchupPlan',
+      toolSummary: `${t.gameTitle} · ${t.mapOrMode} (${t.region}) · Win Rate proyectado ${t.projectedWinRatePct}%`,
+    };
+  }
+  if (first.name === 'inspectPlatformBlueprint' && execution.platformBlueprint) {
+    const p = execution.platformBlueprint;
+    return {
+      toolName: 'inspectPlatformBlueprint',
+      toolSummary: `Plataforma ${p.platform.toUpperCase()} · Latencia objetivo ≤ ${p.targetLatencyMs} ms · ${p.focusArea}`,
+    };
+  }
+  if (first.name === 'benchmarkCompetitors' && execution.competitiveBenchmark) {
+    const c = execution.competitiveBenchmark;
+    return {
+      toolName: 'benchmarkCompetitors',
+      toolSummary: `${c.vertical} vs ${c.primaryCompetitor} · ${c.differentiationLevers.length} palancas clave`,
+    };
+  }
+  return {
+    toolName: first.name,
+    toolSummary: JSON.stringify(first.result).slice(0, 280),
+  };
+}
+
+function VantsCoreApp() {
+  const [activeTab, setActiveTab] = useState<NavTab>('command');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [authLoading, setAuthLoading] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [mfaResolver, setMfaResolver] = useState<MultiFactorResolver | null>(null);
+
+  const [engineMode, setEngineMode] = useState<EngineMode>('server_gateway');
+  const [isDispatching, setIsDispatching] = useState(false);
+  const [dispatchError, setDispatchError] = useState<string | null>(null);
+
+  // Local state (used seamlessly in unauthenticated preview and merged with active session details)
+  const [localTasks, setLocalTasks] = useState<AiTaskRecord[]>(VANTS_SEED_TASKS);
+  const [localReports, setLocalReports] = useState<ScoutingReportRecord[]>(VANTS_SEED_REPORTS);
+  const [localEvents, setLocalEvents] = useState<MatchEventRecord[]>(VANTS_SEED_EVENTS);
+
+  // Live Firestore synced collections when authenticated
+  const [cloudTasks, setCloudTasks] = useState<AiTaskRecord[]>([]);
+  const [cloudReports, setCloudReports] = useState<ScoutingReportRecord[]>([]);
+  const [cloudEvents, setCloudEvents] = useState<MatchEventRecord[]>([]);
+
+  // Cache rich structured payloads keyed by taskId
+  const [richPayloads, setRichPayloads] = useState<
+    Record<
+      string,
+      Pick<
+        AiTaskRecord,
+        | 'scoutingReport'
+        | 'sponsorRoi'
+        | 'discordAlert'
+        | 'tacticalPlan'
+        | 'platformBlueprint'
+        | 'competitiveBenchmark'
+      >
+    >
+  >({});
+  const [latestTaskId, setLatestTaskId] = useState<string | null>(VANTS_SEED_TASKS[0]?.id ?? null);
+
+  const promptInputRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    ensureVantsAppCheck();
+    const unsub = onAuthStateChanged(auth, (user) => {
+      setFirebaseUser(user);
+      setAuthReady(true);
+    });
+    return () => unsub();
+  }, []);
+
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [activeTab]);
+
+  // Real-time Cloud Firestore listeners (only attached once authenticated)
+  useEffect(() => {
+    if (!authReady || !firebaseUser) {
+      setCloudTasks([]);
+      setCloudReports([]);
+      setCloudEvents([]);
+      return;
+    }
+
+    const uid = firebaseUser.uid;
+
+    const tasksQuery = query(collection(db, 'ai_tasks'), where('ownerUid', '==', uid));
+    const unsubTasks = onSnapshot(
+      tasksQuery,
+      (snap) => {
+        const docs = snap.docs
+          .map((d) => {
+            const data = d.data();
+            return {
+              sortKey: getTimestampMillis(data.createdAt),
+              record: {
+                id: d.id,
+                ownerUid: String(data.ownerUid ?? uid),
+                organizationId: String(data.organizationId ?? 'vants_global_hq'),
+                userRole: data.userRole ?? 'head_coach',
+                prompt: String(data.prompt ?? ''),
+                targetAgent: data.targetAgent ?? 'scouting',
+                priority: Number(data.priority ?? 3),
+                reasoning: String(data.reasoning ?? ''),
+                status: (data.status ?? 'pending_approval') as ApprovalStatus,
+                toolName: String(data.toolName ?? 'none'),
+                toolSummary: String(data.toolSummary ?? ''),
+                responseText: String(data.responseText ?? ''),
+                engineMode: (data.engineMode ?? 'server_gateway') as EngineMode,
+                createdAtLabel: formatTimestampLabel(data.createdAt),
+              } satisfies AiTaskRecord,
+            };
+          })
+          .sort((a, b) => b.sortKey - a.sortKey)
+          .map((item) => item.record);
+        setCloudTasks(docs);
+      },
+      (err) => {
+        handleFirestoreError(err, OperationType.LIST, 'ai_tasks');
+      }
+    );
+
+    const reportsQuery = query(collection(db, 'scouting_reports'), where('ownerUid', '==', uid));
+    const unsubReports = onSnapshot(
+      reportsQuery,
+      (snap) => {
+        const docs = snap.docs
+          .map((d) => {
+            const data = d.data();
+            return {
+              sortKey: getTimestampMillis(data.createdAt),
+              record: {
+                id: d.id,
+                ownerUid: String(data.ownerUid ?? uid),
+                taskId: String(data.taskId ?? ''),
+                playerTag: String(data.playerTag ?? ''),
+                gameTitle: String(data.gameTitle ?? ''),
+                region: String(data.region ?? ''),
+                performanceScore: Number(data.performanceScore ?? 0),
+                strengths: Array.isArray(data.strengths) ? data.strengths.map(String) : [],
+                riskFactors: Array.isArray(data.riskFactors) ? data.riskFactors.map(String) : [],
+                recommendation: String(data.recommendation ?? ''),
+                status: (data.status ?? 'pending_approval') as ApprovalStatus,
+                createdAtLabel: formatTimestampLabel(data.createdAt),
+              } satisfies ScoutingReportRecord,
+            };
+          })
+          .sort((a, b) => b.sortKey - a.sortKey)
+          .map((item) => item.record);
+        setCloudReports(docs);
+      },
+      (err) => {
+        handleFirestoreError(err, OperationType.LIST, 'scouting_reports');
+      }
+    );
+
+    const eventsQuery = query(collection(db, 'match_events'), where('ownerUid', '==', uid));
+    const unsubEvents = onSnapshot(
+      eventsQuery,
+      (snap) => {
+        const docs = snap.docs
+          .map((d) => {
+            const data = d.data();
+            return {
+              sortKey: getTimestampMillis(data.createdAt),
+              record: {
+                id: d.id,
+                ownerUid: String(data.ownerUid ?? uid),
+                provider: data.provider ?? 'riot',
+                gameTitle: String(data.gameTitle ?? 'Valorant'),
+                tournament: String(data.tournament ?? ''),
+                region: String(data.region ?? 'LATAM'),
+                mvpTag: String(data.mvpTag ?? ''),
+                score: String(data.score ?? '2-0'),
+                status: data.status === 'ingested' ? 'ingested' : 'processed',
+                linkedTaskId: String(data.linkedTaskId ?? ''),
+                createdAtLabel: formatTimestampLabel(data.createdAt),
+              } satisfies MatchEventRecord,
+            };
+          })
+          .sort((a, b) => b.sortKey - a.sortKey)
+          .map((item) => item.record);
+        setCloudEvents(docs);
+      },
+      (err) => {
+        handleFirestoreError(err, OperationType.LIST, 'match_events');
+      }
+    );
+
+    return () => {
+      unsubTasks();
+      unsubReports();
+      unsubEvents();
+    };
+  }, [authReady, firebaseUser]);
+
+  const rawTasks = firebaseUser ? cloudTasks : localTasks;
+  const tasks: AiTaskRecord[] = rawTasks.map((t) => {
+    const rich = richPayloads[t.id];
+    const matchingReport = (firebaseUser ? cloudReports : localReports).find(
+      (r) => r.taskId === t.id
+    );
+    return {
+      ...t,
+      scoutingReport:
+        t.scoutingReport ??
+        rich?.scoutingReport ??
+        (matchingReport
+          ? {
+              playerTag: matchingReport.playerTag,
+              gameTitle: matchingReport.gameTitle,
+              region: matchingReport.region,
+              performanceScore: matchingReport.performanceScore,
+              strengths: matchingReport.strengths,
+              riskFactors: matchingReport.riskFactors,
+              recommendation: matchingReport.recommendation,
+            }
+          : undefined),
+      sponsorRoi: t.sponsorRoi ?? rich?.sponsorRoi,
+      discordAlert: t.discordAlert ?? rich?.discordAlert,
+      tacticalPlan: t.tacticalPlan ?? rich?.tacticalPlan,
+      platformBlueprint: t.platformBlueprint ?? rich?.platformBlueprint,
+      competitiveBenchmark: t.competitiveBenchmark ?? rich?.competitiveBenchmark,
+    };
+  });
+
+  const reports = firebaseUser ? cloudReports : localReports;
+  const events = firebaseUser ? cloudEvents : localEvents;
+  const pendingCount = tasks.filter((t) => t.status === 'pending_approval').length;
+  const latestTask = tasks.find((t) => t.id === latestTaskId) ?? tasks[0] ?? null;
+
+  async function handleSignIn() {
+    setAuthLoading(true);
+    setAuthError(null);
+    const recaptchaCheck = executeRecaptchaLoginCheck();
+    try {
+      await signInWithPopup(auth, googleProvider);
+      const recaptchaResult = await recaptchaCheck;
+      if (recaptchaResult.token) {
+        void assessRecaptchaTokenOnServer(recaptchaResult.token, 'LOGIN');
+      }
+    } catch (err) {
+      if (isMultiFactorAuthError(err)) {
+        setMfaResolver(getMultiFactorResolver(auth, err as MultiFactorError));
+      } else {
+        setAuthError(mapFirebaseMfaError(err));
+      }
+    } finally {
+      setAuthLoading(false);
+    }
+  }
+
+  async function handleSignOut() {
+    setAuthLoading(true);
+    setAuthError(null);
+    try {
+      await signOut(auth);
+      setLatestTaskId(localTasks[0]?.id ?? null);
+    } finally {
+      setAuthLoading(false);
+    }
+  }
+
+  async function persistExecution(
+    request: TaskRequest,
+    execution: VantsExecutionResult,
+    webhookMeta?: {
+      provider: MatchEventProvider;
+      gameTitle: string;
+      tournament: string;
+      region: string;
+      mvpTag: string;
+      score: string;
+    }
+  ) {
+    const taskId = buildFirestoreSafeId('task');
+    const reportId = execution.scoutingReport ? buildFirestoreSafeId('rep') : null;
+    const eventId = webhookMeta ? buildFirestoreSafeId('evt') : null;
+    const { toolName, toolSummary } = summarizeToolTrace(execution);
+
+    setRichPayloads((prev) => ({
+      ...prev,
+      [taskId]: {
+        scoutingReport: execution.scoutingReport,
+        sponsorRoi: execution.sponsorRoi,
+        discordAlert: execution.discordAlert,
+        tacticalPlan: execution.tacticalPlan,
+        platformBlueprint: execution.platformBlueprint,
+        competitiveBenchmark: execution.competitiveBenchmark,
+      },
+    }));
+    setLatestTaskId(taskId);
+
+    if (firebaseUser) {
+      const batch = writeBatch(db);
+      const taskPayload = buildAiTaskFirestorePayload({
+        ownerUid: firebaseUser.uid,
+        organizationId: request.organizationId,
+        userRole: request.userRole,
+        prompt: request.prompt,
+        targetAgent: execution.decision.targetAgent,
+        priority: execution.decision.priority,
+        reasoning: execution.decision.reasoning,
+        toolName,
+        toolSummary,
+        responseText: execution.responseText,
+        engineMode: execution.engineMode,
+      });
+
+      batch.set(doc(db, 'ai_tasks', taskId), {
+        ...taskPayload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      if (reportId && execution.scoutingReport) {
+        const reportPayload = buildScoutingReportFirestorePayload({
+          ownerUid: firebaseUser.uid,
+          taskId,
+          report: execution.scoutingReport,
+        });
+        batch.set(doc(db, 'scouting_reports', reportId), {
+          ...reportPayload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      if (eventId && webhookMeta) {
+        const eventPayload = buildMatchEventFirestorePayload({
+          ownerUid: firebaseUser.uid,
+          ...webhookMeta,
+          linkedTaskId: taskId,
+        });
+        batch.set(doc(db, 'match_events', eventId), {
+          ...eventPayload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      try {
+        await batch.commit();
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `ai_tasks/${taskId}`);
+      }
+      return;
+    }
+
+    // Unauthenticated preview session state
+    const nowLabel = new Date().toLocaleTimeString('es-419', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+
+    const newTask: AiTaskRecord = {
+      id: taskId,
+      ownerUid: 'local_preview',
+      organizationId: request.organizationId,
+      userRole: request.userRole,
+      prompt: request.prompt,
+      targetAgent: execution.decision.targetAgent,
+      priority: execution.decision.priority,
+      reasoning: execution.decision.reasoning,
+      status: 'pending_approval',
+      toolName,
+      toolSummary,
+      responseText: execution.responseText,
+      engineMode: execution.engineMode,
+      createdAtLabel: nowLabel,
+      scoutingReport: execution.scoutingReport,
+      sponsorRoi: execution.sponsorRoi,
+      discordAlert: execution.discordAlert,
+      tacticalPlan: execution.tacticalPlan,
+      platformBlueprint: execution.platformBlueprint,
+      competitiveBenchmark: execution.competitiveBenchmark,
+    };
+
+    setLocalTasks((prev) => [newTask, ...prev]);
+
+    if (reportId && execution.scoutingReport) {
+      const newReport: ScoutingReportRecord = {
+        id: reportId,
+        ownerUid: 'local_preview',
+        taskId,
+        ...execution.scoutingReport,
+        status: 'pending_approval',
+        createdAtLabel: nowLabel,
+      };
+      setLocalReports((prev) => [newReport, ...prev]);
+    }
+
+    if (eventId && webhookMeta) {
+      const newEvent: MatchEventRecord = {
+        id: eventId,
+        ownerUid: 'local_preview',
+        ...webhookMeta,
+        status: 'processed',
+        linkedTaskId: taskId,
+        createdAtLabel: nowLabel,
+      };
+      setLocalEvents((prev) => [newEvent, ...prev]);
+    }
+  }
+
+  async function parseJsonOrNull<T>(response: Response): Promise<T | null> {
+    const contentType = response.headers.get('content-type') ?? '';
+    if (!contentType.toLowerCase().includes('application/json')) {
+      return null;
+    }
+    try {
+      return (await response.json()) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  async function handleDispatchTask(request: TaskRequest) {
+    setIsDispatching(true);
+    setDispatchError(null);
+    try {
+      let execution: VantsExecutionResult;
+      if (engineMode === 'firebase_ai_logic') {
+        execution = await vantsFirebaseAiOrchestrator.execute(request);
+      } else {
+        const recaptcha = await executeRecaptchaAction('submit');
+        const response = await fetch('/api/vants/dispatch', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(recaptcha.token ? { 'X-Recaptcha-Token': recaptcha.token } : {}),
+          },
+          body: JSON.stringify(request),
+        });
+        const data = await parseJsonOrNull<VantsExecutionResult & { message?: string }>(response);
+        if (!data) {
+          // Static hosting (e.g. Cloudflare Pages / Firebase Hosting) serves index.html for /api/*;
+          // fall back seamlessly to Firebase AI Logic SDK directly from the client.
+          execution = await vantsFirebaseAiOrchestrator.execute(request);
+        } else if (!response.ok) {
+          throw new Error(data.message ?? 'Error al despachar la solicitud en VANTS Core.');
+        } else {
+          execution = data;
+        }
+      }
+
+      await persistExecution(request, execution);
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'No se pudo completar la ejecución del agente.';
+      setDispatchError(
+        engineMode === 'firebase_ai_logic'
+          ? `${message} Verifica que Firebase AI Logic esté habilitado en tu proyecto o cambia el motor a "Gateway Seguro".`
+          : message
+      );
+    } finally {
+      setIsDispatching(false);
+    }
+  }
+
+  async function handleTriggerWebhook(payload: {
+    provider: MatchEventProvider;
+    gameTitle: string;
+    tournament: string;
+    region: string;
+    mvpTag: string;
+    score: string;
+  }) {
+    setIsDispatching(true);
+    setDispatchError(null);
+    try {
+      const recaptcha = await executeRecaptchaAction('WEBHOOK_SIMULATE');
+      const syntheticRequest: TaskRequest = {
+        organizationId: 'vants_global_hq',
+        userRole: 'automated_tournament_system',
+        prompt: `Webhook ${payload.provider.toUpperCase()} · ${payload.tournament} (${payload.score}) · Evaluar MVP ${payload.mvpTag} (${payload.gameTitle}, ${payload.region})`,
+        contextData: payload,
+      };
+
+      const response = await fetch('/api/vants/webhooks/match-finished', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(recaptcha.token ? { 'X-Recaptcha-Token': recaptcha.token } : {}),
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = await parseJsonOrNull<{
+        execution?: VantsExecutionResult;
+        message?: string;
+      }>(response);
+
+      let execution: VantsExecutionResult;
+      if (!data) {
+        execution = await vantsFirebaseAiOrchestrator.execute(syntheticRequest);
+      } else if (!response.ok || !data.execution) {
+        throw new Error(data.message ?? 'Error al procesar el webhook de partida finalizada.');
+      } else {
+        execution = data.execution;
+      }
+
+      await persistExecution(syntheticRequest, execution, payload);
+    } catch (err) {
+      setDispatchError(
+        err instanceof Error ? err.message : 'No se pudo procesar el webhook del torneo.'
+      );
+    } finally {
+      setIsDispatching(false);
+    }
+  }
+
+  async function handleTaskDecision(taskId: string, decision: 'approved' | 'rejected') {
+    const linkedReport = reports.find((r) => r.taskId === taskId);
+
+    if (firebaseUser) {
+      try {
+        await updateDoc(doc(db, 'ai_tasks', taskId), {
+          status: decision,
+          updatedAt: serverTimestamp(),
+        });
+        if (linkedReport && linkedReport.status === 'pending_approval') {
+          await updateDoc(doc(db, 'scouting_reports', linkedReport.id), {
+            status: decision,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `ai_tasks/${taskId}`);
+      }
+      return;
+    }
+
+    setLocalTasks((prev) =>
+      prev.map((t) =>
+        t.id === taskId && t.status === 'pending_approval' ? { ...t, status: decision } : t
+      )
+    );
+    if (linkedReport) {
+      setLocalReports((prev) =>
+        prev.map((r) =>
+          r.id === linkedReport.id && r.status === 'pending_approval'
+            ? { ...r, status: decision }
+            : r
+        )
+      );
+    }
+  }
+
+  async function handleReportDecision(
+    reportId: string,
+    taskId: string,
+    decision: 'approved' | 'rejected'
+  ) {
+    if (firebaseUser) {
+      try {
+        await updateDoc(doc(db, 'scouting_reports', reportId), {
+          status: decision,
+          updatedAt: serverTimestamp(),
+        });
+        const parentTask = tasks.find((t) => t.id === taskId);
+        if (parentTask && parentTask.status === 'pending_approval') {
+          await updateDoc(doc(db, 'ai_tasks', taskId), {
+            status: decision,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `scouting_reports/${reportId}`);
+      }
+      return;
+    }
+
+    setLocalReports((prev) =>
+      prev.map((r) =>
+        r.id === reportId && r.status === 'pending_approval' ? { ...r, status: decision } : r
+      )
+    );
+    setLocalTasks((prev) =>
+      prev.map((t) =>
+        t.id === taskId && t.status === 'pending_approval' ? { ...t, status: decision } : t
+      )
+    );
+  }
+
+  function handleFocusNewOrder() {
+    setActiveTab('command');
+    setMobileMenuOpen(false);
+    setTimeout(() => {
+      promptInputRef.current?.focus();
+    }, 60);
+  }
+
+  function handleLaunchOrderFromHub(request: TaskRequest) {
+    setActiveTab('command');
+    setMobileMenuOpen(false);
+    void handleDispatchTask(request);
+  }
+
+  const currentNav = NAV_ITEMS.find((item) => item.id === activeTab) ?? NAV_ITEMS[0];
+
+  function renderNavIcon(id: NavTab) {
+    switch (id) {
+      case 'command':
+        return <Terminal className="w-4 h-4 shrink-0" aria-hidden="true" />;
+      case 'approvals':
+        return <ListChecks className="w-4 h-4 shrink-0" aria-hidden="true" />;
+      case 'scouting':
+        return <Crosshair className="w-4 h-4 shrink-0" aria-hidden="true" />;
+      case 'events':
+        return <Radio className="w-4 h-4 shrink-0" aria-hidden="true" />;
+      case 'platforms':
+        return <Globe className="w-4 h-4 shrink-0" aria-hidden="true" />;
+      case 'competitive':
+        return <Trophy className="w-4 h-4 shrink-0" aria-hidden="true" />;
+      case 'architecture':
+        return <Layers className="w-4 h-4 shrink-0" aria-hidden="true" />;
+    }
+  }
+
+  return (
+    <div className="min-h-screen bg-[#09090B] text-zinc-100 flex">
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:shrink-0 lg:sticky lg:top-0 lg:h-screen border-r border-zinc-800 bg-[#111114]">
+        <div className="h-16 px-5 border-b border-zinc-800 flex items-center gap-3">
+          <div className="w-8 h-8 rounded-md bg-[#DC2626] flex items-center justify-center shrink-0">
+            <Shield className="w-4 h-4 text-white" aria-hidden="true" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-sm font-bold tracking-tight text-zinc-50 leading-none">
+              VANTS Core
+            </div>
+            <div className="text-[11px] font-mono text-zinc-400 mt-1 truncate">
+              Esports AI Orchestrator
+            </div>
+          </div>
+        </div>
+
+        <nav aria-label="Navegación principal" className="flex-1 p-3 space-y-1">
+          {NAV_ITEMS.map((item) => {
+            const isActive = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                className={`w-full flex items-center justify-between gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-500 ${
+                  isActive
+                    ? 'bg-[#DC2626]/15 text-zinc-50 border border-red-600/50'
+                    : 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900 border border-transparent'
+                }`}
+              >
+                <span className="flex items-center gap-2.5 truncate">
+                  <span className={isActive ? 'text-red-500' : 'text-zinc-500'}>
+                    {renderNavIcon(item.id)}
+                  </span>
+                  <span className="truncate">{item.label}</span>
+                </span>
+                {item.id === 'approvals' && pendingCount > 0 && (
+                  <span className="font-mono text-xs font-semibold text-amber-400 tabular-nums">
+                    {pendingCount}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="p-4 border-t border-zinc-800 space-y-1 text-xs">
+          <div className="font-mono uppercase text-zinc-500">Persistencia Firestore</div>
+          <div className="font-medium text-zinc-200 truncate">
+            {firebaseUser ? firebaseUser.email ?? 'Usuario autenticado' : 'Sesión local (vista previa)'}
+          </div>
+          <div className="font-mono text-[11px] text-zinc-500 truncate">
+            {firebaseConfig.projectId}
+          </div>
+        </div>
+      </aside>
+
+      {/* Mobile Drawer */}
+      {mobileMenuOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden flex">
+          <div
+            className="fixed inset-0 bg-black/70"
+            onClick={() => setMobileMenuOpen(false)}
+            aria-hidden="true"
+          />
+          <aside className="relative w-72 max-w-[85vw] bg-[#111114] border-r border-zinc-800 flex flex-col z-10">
+            <div className="h-16 px-4 border-b border-zinc-800 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="w-7 h-7 rounded-md bg-[#DC2626] flex items-center justify-center">
+                  <Shield className="w-4 h-4 text-white" aria-hidden="true" />
+                </div>
+                <span className="text-sm font-bold text-zinc-50">VANTS Core</span>
+              </div>
+              <button
+                type="button"
+                aria-label="Cerrar menú"
+                onClick={() => setMobileMenuOpen(false)}
+                className="p-1.5 rounded-md text-zinc-400 hover:text-zinc-100 cursor-pointer"
+              >
+                <X className="w-5 h-5" aria-hidden="true" />
+              </button>
+            </div>
+            <nav aria-label="Navegación móvil" className="flex-1 p-3 space-y-1">
+              {NAV_ITEMS.map((item) => {
+                const isActive = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveTab(item.id);
+                      setMobileMenuOpen(false);
+                    }}
+                    className={`w-full flex items-center justify-between gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                      isActive
+                        ? 'bg-[#DC2626]/15 text-zinc-50 border border-red-600/50'
+                        : 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900 border border-transparent'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <span className={isActive ? 'text-red-500' : 'text-zinc-500'}>
+                        {renderNavIcon(item.id)}
+                      </span>
+                      <span>{item.label}</span>
+                    </span>
+                    {item.id === 'approvals' && pendingCount > 0 && (
+                      <span className="font-mono text-xs font-semibold text-amber-400 tabular-nums">
+                        {pendingCount}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+          </aside>
+        </div>
+      )}
+
+      {/* Main Content Shell */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        {/* Clean 3-Zone Top Bar */}
+        <header className="h-16 border-b border-zinc-800 bg-[#111114] px-4 sm:px-6 flex items-center justify-between gap-4 sticky top-0 z-30">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              aria-label="Abrir navegación"
+              onClick={() => setMobileMenuOpen(true)}
+              className="lg:hidden p-2 -ml-1 rounded-md text-zinc-300 hover:text-white hover:bg-zinc-800 cursor-pointer"
+            >
+              <Menu className="w-5 h-5" aria-hidden="true" />
+            </button>
+            <h1 className="text-sm sm:text-base font-semibold text-zinc-100 truncate">
+              {currentNav.sectionTitle}
+            </h1>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {firebaseUser ? (
+              <button
+                type="button"
+                disabled={authLoading}
+                onClick={() => void handleSignOut()}
+                aria-label="Cerrar sesión"
+                className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 px-2.5 sm:px-3 py-1.5 text-xs font-medium text-zinc-200 transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-500"
+              >
+                <LogOut className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span className="hidden sm:inline">Cerrar sesión</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={authLoading}
+                onClick={() => void handleSignIn()}
+                aria-label="Conectar con Google"
+                className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 hover:border-zinc-500 px-2.5 sm:px-3 py-1.5 text-xs font-medium text-zinc-200 transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-500"
+              >
+                <LogIn className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>Conectar<span className="hidden sm:inline"> Google</span></span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={handleFocusNewOrder}
+              aria-label="Nueva orden"
+              className="inline-flex items-center gap-1.5 rounded-md bg-[#DC2626] hover:bg-[#B91C1C] px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-white transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-400"
+            >
+              <Plus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>Nueva<span className="hidden sm:inline"> orden</span></span>
+            </button>
+          </div>
+        </header>
+
+        {authError && (
+          <div
+            role="alert"
+            className="mx-4 sm:mx-6 mt-4 rounded-md border border-red-800/80 bg-red-950/40 px-4 py-2.5 text-xs text-red-200"
+          >
+            {authError}
+          </div>
+        )}
+
+        <main className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto">
+          {activeTab === 'command' && (
+            <VantsCommandCenter
+              tasks={tasks}
+              reportsCount={reports.length}
+              eventsCount={events.length}
+              engineMode={engineMode}
+              onEngineModeChange={setEngineMode}
+              isDispatching={isDispatching}
+              dispatchError={dispatchError}
+              latestTask={latestTask}
+              onDispatchTask={handleDispatchTask}
+              onTriggerWebhook={handleTriggerWebhook}
+              onDecision={handleTaskDecision}
+              promptInputRef={promptInputRef}
+            />
+          )}
+
+          {activeTab === 'approvals' && (
+            <VantsApprovalQueue tasks={tasks} onDecision={handleTaskDecision} />
+          )}
+
+          {activeTab === 'scouting' && (
+            <VantsScoutingReportsView
+              reports={reports}
+              onDecision={handleReportDecision}
+            />
+          )}
+
+          {activeTab === 'events' && (
+            <VantsMatchEventsView
+              events={events}
+              isDispatching={isDispatching}
+              onTriggerWebhook={handleTriggerWebhook}
+            />
+          )}
+
+          {activeTab === 'platforms' && (
+            <VantsOmniPlatformView
+              projectId={firebaseConfig.projectId}
+              isDispatching={isDispatching}
+              onLaunchOrder={handleLaunchOrderFromHub}
+            />
+          )}
+
+          {activeTab === 'competitive' && (
+            <VantsCompetitiveHubView
+              isDispatching={isDispatching}
+              onLaunchOrder={handleLaunchOrderFromHub}
+            />
+          )}
+
+          {activeTab === 'architecture' && (
+            <VantsArchitectureView
+              projectId={firebaseConfig.projectId}
+              isSignedIn={Boolean(firebaseUser)}
+              userEmail={firebaseUser?.email ?? null}
+              firebaseUser={firebaseUser}
+              onRequestSignIn={() => void handleSignIn()}
+            />
+          )}
+        </main>
+      </div>
+
+      {mfaResolver && (
+        <VantsMfaChallengeModal
+          resolver={mfaResolver}
+          onSuccess={() => {
+            setMfaResolver(null);
+            setAuthError(null);
+          }}
+          onCancel={() => setMfaResolver(null)}
+        />
+      )}
+    </div>
+  );
+}
+
+export function App() {
+  return (
+    <ErrorBoundary>
+      <VantsCoreApp />
+    </ErrorBoundary>
+  );
+}
+
+export default App;

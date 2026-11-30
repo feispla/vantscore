@@ -1,0 +1,470 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Phase 3: Reusable hardened primitives
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidStringList(items, maxLen, maxItemLen) {
+      return items is list
+        && items.size() <= maxLen
+        && (
+          items.size() == 0
+          || (items[0] is string && items[0].size() >= 1 && items[0].size() <= maxItemLen)
+        );
+    }
+
+    // Pillar 2: Validation Blueprints (synchronized verbatim with firebase-blueprint.json)
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'platform',
+          'checkedItems',
+          'completedSteps',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'platform',
+          'checkedItems',
+          'completedSteps',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 48
+        && data.platform is string
+        && data.platform in ['web', 'android', 'ios']
+        && isValidStringList(data.checkedItems, 30, 64)
+        && isValidStringList(data.completedSteps, 20, 64)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLeaderboardEntry(data) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'score',
+          'visibility',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'score',
+          'visibility',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 48
+        && data.score is int
+        && data.score >= 0
+        && data.score <= 1000000
+        && data.visibility is string
+        && data.visibility == 'public'
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAiTask(data) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'organizationId',
+          'userRole',
+          'prompt',
+          'targetAgent',
+          'priority',
+          'reasoning',
+          'status',
+          'toolName',
+          'toolSummary',
+          'responseText',
+          'engineMode',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid',
+          'organizationId',
+          'userRole',
+          'prompt',
+          'targetAgent',
+          'priority',
+          'reasoning',
+          'status',
+          'toolName',
+          'toolSummary',
+          'responseText',
+          'engineMode',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && data.organizationId is string
+        && data.organizationId.size() >= 1
+        && data.organizationId.size() <= 80
+        && data.userRole is string
+        && data.userRole in [
+          'head_coach',
+          'cmo',
+          'community_manager',
+          'automated_tournament_system',
+          'esports_director',
+          'platform_architect'
+        ]
+        && data.prompt is string
+        && data.prompt.size() >= 1
+        && data.prompt.size() <= 2000
+        && data.targetAgent is string
+        && data.targetAgent in [
+          'scouting',
+          'sponsorship',
+          'community',
+          'tactics',
+          'platform_ops',
+          'competitive_intel'
+        ]
+        && data.priority is int
+        && data.priority >= 1
+        && data.priority <= 5
+        && data.reasoning is string
+        && data.reasoning.size() >= 1
+        && data.reasoning.size() <= 600
+        && data.status is string
+        && data.status in ['pending_approval', 'approved', 'rejected']
+        && data.toolName is string
+        && data.toolName.size() >= 1
+        && data.toolName.size() <= 64
+        && data.toolSummary is string
+        && data.toolSummary.size() >= 1
+        && data.toolSummary.size() <= 1500
+        && data.responseText is string
+        && data.responseText.size() >= 1
+        && data.responseText.size() <= 6000
+        && data.engineMode is string
+        && data.engineMode in ['server_gateway', 'firebase_ai_logic']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidScoutingReport(data) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'taskId',
+          'playerTag',
+          'gameTitle',
+          'region',
+          'performanceScore',
+          'strengths',
+          'riskFactors',
+          'recommendation',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid',
+          'taskId',
+          'playerTag',
+          'gameTitle',
+          'region',
+          'performanceScore',
+          'strengths',
+          'riskFactors',
+          'recommendation',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && isValidId(data.taskId)
+        && data.playerTag is string
+        && data.playerTag.size() >= 1
+        && data.playerTag.size() <= 64
+        && data.gameTitle is string
+        && data.gameTitle.size() >= 1
+        && data.gameTitle.size() <= 64
+        && data.region is string
+        && data.region.size() >= 1
+        && data.region.size() <= 32
+        && data.performanceScore is number
+        && data.performanceScore >= 0
+        && data.performanceScore <= 100
+        && isValidStringList(data.strengths, 10, 200)
+        && isValidStringList(data.riskFactors, 10, 200)
+        && data.recommendation is string
+        && data.recommendation.size() >= 1
+        && data.recommendation.size() <= 200
+        && data.status is string
+        && data.status in ['pending_approval', 'approved', 'rejected']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMatchEvent(data) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'provider',
+          'gameTitle',
+          'tournament',
+          'region',
+          'mvpTag',
+          'score',
+          'status',
+          'linkedTaskId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid',
+          'provider',
+          'gameTitle',
+          'tournament',
+          'region',
+          'mvpTag',
+          'score',
+          'status',
+          'linkedTaskId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && data.provider is string
+        && data.provider in ['riot', 'steam', 'faceit', 'twitch', 'youtube', 'discord']
+        && data.gameTitle is string
+        && data.gameTitle.size() >= 1
+        && data.gameTitle.size() <= 64
+        && data.tournament is string
+        && data.tournament.size() >= 1
+        && data.tournament.size() <= 100
+        && data.region is string
+        && data.region.size() >= 1
+        && data.region.size() <= 32
+        && data.mvpTag is string
+        && data.mvpTag.size() >= 1
+        && data.mvpTag.size() <= 64
+        && data.score is string
+        && data.score.size() >= 1
+        && data.score.size() <= 32
+        && data.status is string
+        && data.status in ['ingested', 'processed']
+        && isValidId(data.linkedTaskId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Collection 1: /users/{uid} — strictly private per-owner profile
+    match /users/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && isOwner(uid);
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidId(uid)
+        && isValidUserProfile(incoming())
+        && isOwner(uid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(uid)
+        && isValidUserProfile(incoming())
+        && isOwner(uid)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['checkedItems', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['completedSteps', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName',
+            'platform',
+            'checkedItems',
+            'completedSteps',
+            'updatedAt'
+          ])
+        );
+
+      allow delete: if isVerifiedUser() && isValidId(uid) && isOwner(uid);
+    }
+
+    // Collection 2: /leaderboard/{uid} — public opt-in ranking with strict owner-only writes
+    match /leaderboard/{uid} {
+      allow get: if isSignedIn()
+        && isValidId(uid)
+        && (isOwner(uid) || (resource != null && existing().visibility == 'public'));
+
+      allow list: if isSignedIn()
+        && existing().visibility == 'public';
+
+      allow create: if isVerifiedUser()
+        && isValidId(uid)
+        && isValidLeaderboardEntry(incoming())
+        && isOwner(uid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(uid)
+        && isValidLeaderboardEntry(incoming())
+        && isOwner(uid)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().visibility == existing().visibility
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['score', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'score', 'updatedAt'])
+        );
+
+      allow delete: if isVerifiedUser() && isValidId(uid) && isOwner(uid);
+    }
+
+    // Collection 3: /ai_tasks/{taskId} — VANTS Core multi-agent tasks with HITL terminal locking
+    match /ai_tasks/{taskId} {
+      allow get: if isSignedIn()
+        && isValidId(taskId)
+        && resource != null
+        && existing().ownerUid == request.auth.uid;
+
+      allow list: if isSignedIn()
+        && existing().ownerUid == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(taskId)
+        && isValidAiTask(incoming())
+        && incoming().status == 'pending_approval'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(taskId)
+        && isValidAiTask(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && existing().status == 'pending_approval'
+        && incoming().status in ['approved', 'rejected']
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+
+      allow delete: if isVerifiedUser()
+        && isValidId(taskId)
+        && existing().ownerUid == request.auth.uid;
+    }
+
+    // Collection 4: /scouting_reports/{reportId} — ScoutAgent structured reports with HITL terminal locking
+    match /scouting_reports/{reportId} {
+      allow get: if isSignedIn()
+        && isValidId(reportId)
+        && resource != null
+        && existing().ownerUid == request.auth.uid;
+
+      allow list: if isSignedIn()
+        && existing().ownerUid == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(reportId)
+        && isValidScoutingReport(incoming())
+        && incoming().status == 'pending_approval'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/ai_tasks/$(incoming().taskId));
+
+      allow update: if isVerifiedUser()
+        && isValidId(reportId)
+        && isValidScoutingReport(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().taskId == existing().taskId
+        && incoming().createdAt == existing().createdAt
+        && existing().status == 'pending_approval'
+        && incoming().status in ['approved', 'rejected']
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+
+      allow delete: if isVerifiedUser()
+        && isValidId(reportId)
+        && existing().ownerUid == request.auth.uid;
+    }
+
+    // Collection 5: /match_events/{eventId} — Tournament webhook events ingested in Layer 1
+    match /match_events/{eventId} {
+      allow get: if isSignedIn()
+        && isValidId(eventId)
+        && resource != null
+        && existing().ownerUid == request.auth.uid;
+
+      allow list: if isSignedIn()
+        && existing().ownerUid == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(eventId)
+        && isValidMatchEvent(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/ai_tasks/$(incoming().linkedTaskId));
+
+      allow update: if isVerifiedUser()
+        && isValidId(eventId)
+        && isValidMatchEvent(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && existing().status == 'ingested'
+        && incoming().status == 'processed'
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'linkedTaskId', 'updatedAt']);
+
+      allow delete: if isVerifiedUser()
+        && isValidId(eventId)
+        && existing().ownerUid == request.auth.uid;
+    }
+  }
+}
