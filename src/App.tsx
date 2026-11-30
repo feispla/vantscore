@@ -1,11 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  getMultiFactorResolver,
   onAuthStateChanged,
   signInWithPopup,
   signOut,
-  type MultiFactorError,
-  type MultiFactorResolver,
   type User,
 } from 'firebase/auth';
 import {
@@ -72,12 +69,11 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { VantsApprovalQueue } from './components/vants/VantsApprovalQueue';
 import { VantsArchitectureView } from './components/vants/VantsArchitectureView';
 import { VantsCommandCenter } from './components/vants/VantsCommandCenter';
+import { SixAgentMatrixHud } from './components/vants/SixAgentMatrixHud';
 import { VantsCompetitiveHubView } from './components/vants/VantsCompetitiveHubView';
 import { VantsMatchEventsView } from './components/vants/VantsMatchEventsView';
-import { VantsMfaChallengeModal } from './components/vants/VantsMfaChallengeModal';
 import { VantsOmniPlatformView } from './components/vants/VantsOmniPlatformView';
 import { VantsScoutingReportsView } from './components/vants/VantsScoutingReportsView';
-import { isMultiFactorAuthError, mapFirebaseMfaError } from './utils/mfaHelpers';
 
 type NavTab =
   | 'command'
@@ -193,7 +189,6 @@ function VantsCoreApp() {
   const [authReady, setAuthReady] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
-  const [mfaResolver, setMfaResolver] = useState<MultiFactorResolver | null>(null);
 
   const [engineMode, setEngineMode] = useState<EngineMode>('server_gateway');
   const [isDispatching, setIsDispatching] = useState(false);
@@ -408,11 +403,11 @@ function VantsCoreApp() {
         void assessRecaptchaTokenOnServer(recaptchaResult.token, 'LOGIN');
       }
     } catch (err) {
-      if (isMultiFactorAuthError(err)) {
-        setMfaResolver(getMultiFactorResolver(auth, err as MultiFactorError));
-      } else {
-        setAuthError(mapFirebaseMfaError(err));
-      }
+      setAuthError(
+        err instanceof Error
+          ? err.message
+          : 'No se pudo completar el inicio de sesión con Google.'
+      );
     } finally {
       setAuthLoading(false);
     }
@@ -788,19 +783,19 @@ function VantsCoreApp() {
   }
 
   return (
-    <div className="min-h-screen bg-[#09090B] text-zinc-100 flex">
+    <div className="min-h-screen vants-tactical-bg text-zinc-100 flex">
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:shrink-0 lg:sticky lg:top-0 lg:h-screen border-r border-zinc-800 bg-[#111114]">
-        <div className="h-16 px-5 border-b border-zinc-800 flex items-center gap-3">
-          <div className="w-8 h-8 rounded-md bg-[#DC2626] flex items-center justify-center shrink-0">
-            <Shield className="w-4 h-4 text-white" aria-hidden="true" />
+      <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:shrink-0 lg:sticky lg:top-0 lg:h-screen border-r border-zinc-800/80 bg-[#0C0C10]/95 backdrop-blur-md">
+        <div className="h-16 px-5 border-b border-zinc-800/80 flex items-center gap-3">
+          <div className="w-9 h-9 rounded-lg bg-zinc-950 border border-red-500/40 p-1.5 flex items-center justify-center shrink-0 shadow-sm shadow-red-900/40">
+            <img src="/vants-logo.png" alt="VANTS" className="w-full h-full object-contain" />
           </div>
           <div className="min-w-0">
             <div className="text-sm font-bold tracking-tight text-zinc-50 leading-none">
               VANTS Core
             </div>
-            <div className="text-[11px] font-mono text-zinc-400 mt-1 truncate">
-              Esports AI Orchestrator
+            <div className="text-[11px] font-mono text-red-400/90 mt-1 truncate">
+              6-Agent AI Orchestrator
             </div>
           </div>
         </div>
@@ -813,14 +808,14 @@ function VantsCoreApp() {
                 key={item.id}
                 type="button"
                 onClick={() => setActiveTab(item.id)}
-                className={`w-full flex items-center justify-between gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-500 ${
+                className={`w-full flex items-center justify-between gap-2 rounded-lg px-3 py-2.5 text-sm font-medium transition-all whitespace-nowrap cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-500 ${
                   isActive
-                    ? 'bg-[#DC2626]/15 text-zinc-50 border border-red-600/50'
-                    : 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900 border border-transparent'
+                    ? 'bg-gradient-to-r from-[#DC2626]/20 to-transparent text-zinc-50 border border-red-500/50 shadow-sm shadow-red-950/50'
+                    : 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900/80 border border-transparent'
                 }`}
               >
                 <span className="flex items-center gap-2.5 truncate">
-                  <span className={isActive ? 'text-red-500' : 'text-zinc-500'}>
+                  <span className={isActive ? 'text-red-400' : 'text-zinc-500'}>
                     {renderNavIcon(item.id)}
                   </span>
                   <span className="truncate">{item.label}</span>
@@ -835,7 +830,7 @@ function VantsCoreApp() {
           })}
         </nav>
 
-        <div className="p-4 border-t border-zinc-800 space-y-1 text-xs">
+        <div className="p-4 border-t border-zinc-800/80 space-y-1 text-xs">
           <div className="font-mono uppercase text-zinc-500">Persistencia Firestore</div>
           <div className="font-medium text-zinc-200 truncate">
             {firebaseUser ? firebaseUser.email ?? 'Usuario autenticado' : 'Sesión local (vista previa)'}
@@ -854,11 +849,11 @@ function VantsCoreApp() {
             onClick={() => setMobileMenuOpen(false)}
             aria-hidden="true"
           />
-          <aside className="relative w-72 max-w-[85vw] bg-[#111114] border-r border-zinc-800 flex flex-col z-10">
+          <aside className="relative w-72 max-w-[85vw] bg-[#0C0C10] border-r border-zinc-800 flex flex-col z-10">
             <div className="h-16 px-4 border-b border-zinc-800 flex items-center justify-between">
               <div className="flex items-center gap-2.5">
-                <div className="w-7 h-7 rounded-md bg-[#DC2626] flex items-center justify-center">
-                  <Shield className="w-4 h-4 text-white" aria-hidden="true" />
+                <div className="w-8 h-8 rounded-lg bg-zinc-950 border border-red-500/40 p-1 flex items-center justify-center">
+                  <img src="/vants-logo.png" alt="VANTS" className="w-full h-full object-contain" />
                 </div>
                 <span className="text-sm font-bold text-zinc-50">VANTS Core</span>
               </div>
@@ -973,20 +968,31 @@ function VantsCoreApp() {
 
         <main className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto">
           {activeTab === 'command' && (
-            <VantsCommandCenter
-              tasks={tasks}
-              reportsCount={reports.length}
-              eventsCount={events.length}
-              engineMode={engineMode}
-              onEngineModeChange={setEngineMode}
-              isDispatching={isDispatching}
-              dispatchError={dispatchError}
-              latestTask={latestTask}
-              onDispatchTask={handleDispatchTask}
-              onTriggerWebhook={handleTriggerWebhook}
-              onDecision={handleTaskDecision}
-              promptInputRef={promptInputRef}
-            />
+            <>
+              <SixAgentMatrixHud
+                tasks={tasks}
+                reportsCount={reports.length}
+                eventsCount={events.length}
+                engineMode={engineMode}
+                isDispatching={isDispatching}
+                onQuickDispatch={(prompt) => void handleDispatchTask(prompt, 'HEAD_COACH')}
+                onOpenApprovals={() => setActiveTab('approvals')}
+              />
+              <VantsCommandCenter
+                tasks={tasks}
+                reportsCount={reports.length}
+                eventsCount={events.length}
+                engineMode={engineMode}
+                onEngineModeChange={setEngineMode}
+                isDispatching={isDispatching}
+                dispatchError={dispatchError}
+                latestTask={latestTask}
+                onDispatchTask={handleDispatchTask}
+                onTriggerWebhook={handleTriggerWebhook}
+                onDecision={handleTaskDecision}
+                promptInputRef={promptInputRef}
+              />
+            </>
           )}
 
           {activeTab === 'approvals' && (
@@ -1028,23 +1034,10 @@ function VantsCoreApp() {
               projectId={firebaseConfig.projectId}
               isSignedIn={Boolean(firebaseUser)}
               userEmail={firebaseUser?.email ?? null}
-              firebaseUser={firebaseUser}
-              onRequestSignIn={() => void handleSignIn()}
             />
           )}
         </main>
       </div>
-
-      {mfaResolver && (
-        <VantsMfaChallengeModal
-          resolver={mfaResolver}
-          onSuccess={() => {
-            setMfaResolver(null);
-            setAuthError(null);
-          }}
-          onCancel={() => setMfaResolver(null)}
-        />
-      )}
     </div>
   );
 }

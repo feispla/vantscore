@@ -10,6 +10,7 @@
   html {
     font-family: var(--font-sans);
     scroll-behavior: smooth;
+    color-scheme: dark;
   }
 
   h1, h2, h3, h4 {
@@ -24,4 +25,46 @@
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+/* Fondo táctico avanzado VANTS Core (obsidiana + malla sutil + glow carmesí) */
+.vants-tactical-bg {
+  background-color: #070709;
+  background-image:
+    radial-gradient(ellipse 80% 50% at 50% -15%, rgba(220, 38, 38, 0.14), transparent 70%),
+    radial-gradient(ellipse 50% 40% at 95% 10%, rgba(239, 68, 68, 0.06), transparent 60%),
+    linear-gradient(rgba(255, 255, 255, 0.022) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.022) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 36px 36px, 36px 36px;
+}
+
+.vants-glass-panel {
+  background: linear-gradient(160deg, rgba(20, 20, 25, 0.88), rgba(11, 11, 14, 0.94));
+  backdrop-filter: blur(12px);
+}
+
+.vants-agent-card {
+  background: linear-gradient(165deg, rgba(24, 24, 29, 0.9), rgba(12, 12, 16, 0.96));
+  transition: transform 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.vants-agent-card:hover {
+  transform: translateY(-2px);
+  border-color: rgba(239, 68, 68, 0.55);
+  box-shadow: 0 10px 30px -12px rgba(220, 38, 38, 0.35);
+}
+
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: #09090b;
+}
+::-webkit-scrollbar-thumb {
+  background: #27272a;
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #dc2626;
 }
