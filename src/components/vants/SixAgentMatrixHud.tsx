@@ -2,16 +2,11 @@ import React from 'react';
 import {
   Activity,
   Bot,
-  Crosshair,
-  DollarSign,
-  Globe,
-  MessageSquare,
-  Radar,
   ShieldCheck,
-  Sparkles,
   Zap,
 } from 'lucide-react';
-import type { AiTaskRecord } from '../../types/vants';
+import type { AiTaskRecord } from '../../types/vantsCore';
+import { VANTS_AGENTS } from '../../data/vantsAgents';
 
 interface SixAgentMatrixHudProps {
   tasks: AiTaskRecord[];
@@ -22,73 +17,6 @@ interface SixAgentMatrixHudProps {
   onQuickDispatch: (prompt: string) => void;
   onOpenApprovals: () => void;
 }
-
-interface AgentSpec {
-  id: string;
-  name: string;
-  domain: string;
-  role: string;
-  accent: string;
-  quickPrompt: string;
-  icon: React.ReactNode;
-}
-
-const SIX_AGENTS: AgentSpec[] = [
-  {
-    id: 'scouting',
-    name: 'ScoutAgent',
-    domain: 'scouting',
-    role: 'Telemetría, KDA, ACS y detección de talento',
-    accent: 'text-emerald-400 border-emerald-500/30 bg-emerald-500/10',
-    quickPrompt: 'Evalúa telemetría de scouting para el roster principal de VALORANT y propón 2 fichajes con bajo riesgo.',
-    icon: <Radar className="w-4 h-4" />,
-  },
-  {
-    id: 'tactics',
-    name: 'TacticsAgent',
-    domain: 'tactics',
-    role: 'Draft, vetos de mapas y counter-strats',
-    accent: 'text-red-400 border-red-500/30 bg-red-500/10',
-    quickPrompt: 'Diseña plan de veto de mapas y counter-strat anti-operador para el próximo BO3 competitivo.',
-    icon: <Crosshair className="w-4 h-4" />,
-  },
-  {
-    id: 'sponsor',
-    name: 'SponsorAgent',
-    domain: 'sponsor',
-    role: 'Valoración EMV USD y activaciones comerciales',
-    accent: 'text-amber-400 border-amber-500/30 bg-amber-500/10',
-    quickPrompt: 'Calcula proyección de EMV USD para el torneo mensual VANTS y propone paquete de activación para sponsors.',
-    icon: <DollarSign className="w-4 h-4" />,
-  },
-  {
-    id: 'community',
-    name: 'CommunityAgent',
-    domain: 'community',
-    role: 'Anuncios Discord ES/EN, clips y engagement',
-    accent: 'text-indigo-400 border-indigo-500/30 bg-indigo-500/10',
-    quickPrompt: 'Redacta anuncio bilingüe ES/EN para Discord anunciando apertura de inscripciones del circuito VANTS.',
-    icon: <MessageSquare className="w-4 h-4" />,
-  },
-  {
-    id: 'platform',
-    name: 'PlatformOpsAgent',
-    domain: 'platform',
-    role: 'Sincronización Web · Android · Desktop Launcher',
-    accent: 'text-sky-400 border-sky-500/30 bg-sky-500/10',
-    quickPrompt: 'Audita estado de sincronización entre vants.cc, VANTS Launcher PC y App Android con alertas HITL.',
-    icon: <Globe className="w-4 h-4" />,
-  },
-  {
-    id: 'intel',
-    name: 'IntelAgent',
-    domain: 'intel',
-    role: 'Ventaja competitiva, meta y rivales del circuito',
-    accent: 'text-fuchsia-400 border-fuchsia-500/30 bg-fuchsia-500/10',
-    quickPrompt: 'Genera informe de inteligencia competitiva sobre tendencias del meta actual y ventaja táctica VANTS.',
-    icon: <Sparkles className="w-4 h-4" />,
-  },
-];
 
 export const SixAgentMatrixHud: React.FC<SixAgentMatrixHudProps> = ({
   tasks,
@@ -149,23 +77,21 @@ export const SixAgentMatrixHud: React.FC<SixAgentMatrixHudProps> = ({
 
       {/* Grid táctico de los 6 agentes */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">
-        {SIX_AGENTS.map((agent) => {
-          const agentTasks = tasks.filter(
-            (t) =>
-              String(t.domain || '').toLowerCase() === agent.domain ||
-              String(t.assignedAgent || '').toLowerCase().includes(agent.name.toLowerCase()),
-          );
+        {VANTS_AGENTS.map((agent) => {
+          const agentTasks = tasks.filter((t) => t.targetAgent === agent.domain);
           const agentPending = agentTasks.filter((t) => t.status === 'pending_approval').length;
+          const AgentIcon = agent.icon;
 
           return (
             <div
               key={agent.id}
               className="vants-agent-card rounded-xl border border-zinc-800/90 p-3.5 flex flex-col justify-between gap-3"
+              style={{ '--va': agent.accentHex } as React.CSSProperties}
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <div className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 ${agent.accent}`}>
-                    {agent.icon}
+                  <div className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 ${agent.accentClasses}`}>
+                    <AgentIcon className="w-4 h-4" aria-hidden="true" />
                   </div>
                   <div className="min-w-0">
                     <div className="text-sm font-bold text-zinc-100 truncate">{agent.name}</div>

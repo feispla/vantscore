@@ -17,6 +17,7 @@ import {
   type Timestamp,
 } from 'firebase/firestore';
 import {
+  Bot,
   Crosshair,
   Globe,
   Layers,
@@ -70,12 +71,15 @@ import { VantsApprovalQueue } from './components/vants/VantsApprovalQueue';
 import { VantsArchitectureView } from './components/vants/VantsArchitectureView';
 import { VantsCommandCenter } from './components/vants/VantsCommandCenter';
 import { SixAgentMatrixHud } from './components/vants/SixAgentMatrixHud';
+import { AgentsHubView } from './components/vants/AgentsHubView';
+import { VantsAiChat, type ChatSendResult } from './components/vants/VantsAiChat';
 import { VantsCompetitiveHubView } from './components/vants/VantsCompetitiveHubView';
 import { VantsMatchEventsView } from './components/vants/VantsMatchEventsView';
 import { VantsOmniPlatformView } from './components/vants/VantsOmniPlatformView';
 import { VantsScoutingReportsView } from './components/vants/VantsScoutingReportsView';
 
 type NavTab =
+  | 'agentes'
   | 'command'
   | 'approvals'
   | 'scouting'
@@ -91,6 +95,7 @@ interface NavItem {
 }
 
 const NAV_ITEMS: NavItem[] = [
+  { id: 'agentes', label: 'Agentes · Hub', sectionTitle: 'VANTS AI · Central de Agentes' },
   { id: 'command', label: 'Centro de mando', sectionTitle: 'Centro de mando · VantsOrchestrator' },
   { id: 'approvals', label: 'Cola de aprobaciones', sectionTitle: 'Cola Human-in-the-Loop' },
   { id: 'scouting', label: 'Scouting Reports', sectionTitle: 'Scouting Reports · ScoutAgent' },
@@ -182,8 +187,10 @@ function summarizeToolTrace(execution: VantsExecutionResult): {
 }
 
 function VantsCoreApp() {
-  const [activeTab, setActiveTab] = useState<NavTab>('command');
+  const [activeTab, setActiveTab] = useState<NavTab>('agentes');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatInitialAgentId, setChatInitialAgentId] = useState<string | null>(null);
 
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -578,35 +585,36 @@ function VantsCoreApp() {
     }
   }
 
+  async function runExecution(request: TaskRequest): Promise<VantsExecutionResult> {
+    if (engineMode === 'firebase_ai_logic') {
+      return vantsFirebaseAiOrchestrator.execute(request);
+    }
+    const recaptcha = await executeRecaptchaAction('submit');
+    const response = await fetch('/api/vants/dispatch', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(recaptcha.token ? { 'X-Recaptcha-Token': recaptcha.token } : {}),
+      },
+      body: JSON.stringify(request),
+    });
+    const data = await parseJsonOrNull<VantsExecutionResult & { message?: string }>(response);
+    if (!data) {
+      // Static hosting (e.g. Cloudflare Pages / Firebase Hosting) serves index.html for /api/*;
+      // fall back seamlessly to Firebase AI Logic SDK directly from the client.
+      return vantsFirebaseAiOrchestrator.execute(request);
+    }
+    if (!response.ok) {
+      throw new Error(data.message ?? 'Error al despachar la solicitud en VANTS Core.');
+    }
+    return data;
+  }
+
   async function handleDispatchTask(request: TaskRequest) {
     setIsDispatching(true);
     setDispatchError(null);
     try {
-      let execution: VantsExecutionResult;
-      if (engineMode === 'firebase_ai_logic') {
-        execution = await vantsFirebaseAiOrchestrator.execute(request);
-      } else {
-        const recaptcha = await executeRecaptchaAction('submit');
-        const response = await fetch('/api/vants/dispatch', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(recaptcha.token ? { 'X-Recaptcha-Token': recaptcha.token } : {}),
-          },
-          body: JSON.stringify(request),
-        });
-        const data = await parseJsonOrNull<VantsExecutionResult & { message?: string }>(response);
-        if (!data) {
-          // Static hosting (e.g. Cloudflare Pages / Firebase Hosting) serves index.html for /api/*;
-          // fall back seamlessly to Firebase AI Logic SDK directly from the client.
-          execution = await vantsFirebaseAiOrchestrator.execute(request);
-        } else if (!response.ok) {
-          throw new Error(data.message ?? 'Error al despachar la solicitud en VANTS Core.');
-        } else {
-          execution = data;
-        }
-      }
-
+      const execution = await runExecution(request);
       await persistExecution(request, execution);
     } catch (err) {
       const message =
@@ -620,6 +628,22 @@ function VantsCoreApp() {
       );
     } finally {
       setIsDispatching(false);
+    }
+  }
+
+  async function handleChatSend(request: TaskRequest): Promise<ChatSendResult> {
+    try {
+      const execution = await runExecution(request);
+      await persistExecution(request, execution);
+      return { ok: true, execution };
+    } catch (err) {
+      return {
+        ok: false,
+        message:
+          err instanceof Error
+            ? err.message
+            : 'No se pudo ejecutar la orden en el motor de agentes.',
+      };
     }
   }
 
@@ -755,6 +779,12 @@ function VantsCoreApp() {
     }, 60);
   }
 
+  function handleOpenChat(agentId?: string) {
+    setChatInitialAgentId(agentId ?? null);
+    setChatOpen(true);
+    setMobileMenuOpen(false);
+  }
+
   function handleLaunchOrderFromHub(request: TaskRequest) {
     setActiveTab('command');
     setMobileMenuOpen(false);
@@ -765,6 +795,8 @@ function VantsCoreApp() {
 
   function renderNavIcon(id: NavTab) {
     switch (id) {
+      case 'agentes':
+        return <Bot className="w-4 h-4 shrink-0" aria-hidden="true" />;
       case 'command':
         return <Terminal className="w-4 h-4 shrink-0" aria-hidden="true" />;
       case 'approvals':
@@ -792,10 +824,10 @@ function VantsCoreApp() {
           </div>
           <div className="min-w-0">
             <div className="text-sm font-bold tracking-tight text-zinc-50 leading-none">
-              VANTS Core
+              VANTS AI
             </div>
             <div className="text-[11px] font-mono text-red-400/90 mt-1 truncate">
-              6-Agent AI Orchestrator
+              Central de Agentes · 6-Agent Orchestrator
             </div>
           </div>
         </div>
@@ -855,7 +887,7 @@ function VantsCoreApp() {
                 <div className="w-8 h-8 rounded-lg bg-zinc-950 border border-red-500/40 p-1 flex items-center justify-center">
                   <img src="/vants-logo.png" alt="VANTS" className="w-full h-full object-contain" />
                 </div>
-                <span className="text-sm font-bold text-zinc-50">VANTS Core</span>
+                <span className="text-sm font-bold text-zinc-50">VANTS AI</span>
               </div>
               <button
                 type="button"
@@ -967,6 +999,25 @@ function VantsCoreApp() {
         )}
 
         <main className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto">
+          {activeTab === 'agentes' && (
+            <AgentsHubView
+              tasks={tasks}
+              reportsCount={reports.length}
+              eventsCount={events.length}
+              engineMode={engineMode}
+              isDispatching={isDispatching}
+              onQuickDispatch={(request) => void handleDispatchTask(request)}
+              onOpenChat={handleOpenChat}
+              onOpenTab={(tab) => {
+                if (tab === 'command') {
+                  handleFocusNewOrder();
+                  return;
+                }
+                setActiveTab(tab);
+              }}
+            />
+          )}
+
           {activeTab === 'command' && (
             <>
               <SixAgentMatrixHud
@@ -975,7 +1026,13 @@ function VantsCoreApp() {
                 eventsCount={events.length}
                 engineMode={engineMode}
                 isDispatching={isDispatching}
-                onQuickDispatch={(prompt) => void handleDispatchTask(prompt, 'HEAD_COACH')}
+                onQuickDispatch={(prompt) =>
+                  void handleDispatchTask({
+                    organizationId: 'vants_global_hq',
+                    userRole: 'head_coach',
+                    prompt,
+                  })
+                }
                 onOpenApprovals={() => setActiveTab('approvals')}
               />
               <VantsCommandCenter
@@ -1034,10 +1091,39 @@ function VantsCoreApp() {
               projectId={firebaseConfig.projectId}
               isSignedIn={Boolean(firebaseUser)}
               userEmail={firebaseUser?.email ?? null}
+              firebaseUser={firebaseUser}
+              onRequestSignIn={() => void handleSignIn()}
             />
           )}
         </main>
       </div>
+
+      {/* Botón flotante del chat VANTS AI */}
+      {!chatOpen && (
+        <button
+          type="button"
+          onClick={() => handleOpenChat()}
+          aria-label="Abrir chat de VANTS AI"
+          className="vants-chat-fab fixed bottom-5 right-5 z-40 inline-flex items-center gap-2 rounded-full bg-[#DC2626] hover:bg-[#B91C1C] px-4 py-3 text-sm font-semibold text-white shadow-xl shadow-red-950/50 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-400"
+        >
+          <span className="vants-fab-ring absolute inset-0 rounded-full" aria-hidden="true" />
+          <Bot className="w-5 h-5" aria-hidden="true" />
+          <span className="hidden sm:inline">VANTS AI</span>
+        </button>
+      )}
+
+      {/* Chat VANTS AI · Guía Web + 6 agentes */}
+      <VantsAiChat
+        open={chatOpen}
+        onClose={() => setChatOpen(false)}
+        initialAgentId={chatInitialAgentId}
+        onConsumeInitialAgent={() => setChatInitialAgentId(null)}
+        onSend={handleChatSend}
+        onOpenApprovals={() => {
+          setChatOpen(false);
+          setActiveTab('approvals');
+        }}
+      />
     </div>
   );
 }
