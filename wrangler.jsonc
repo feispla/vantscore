@@ -4,7 +4,7 @@
   // Deploy: CLOUDFLARE_API_TOKEN=... npx wrangler deploy
   "name": "vants-ai",
   "compatibility_date": "2026-09-22",
-  "workers_dev": true,
+  "workers_dev": false, // solo ai.vants.cc (sin *.vants.workers.dev)
   // Dominio propio (antes en VANTS-nucleoAI/wrangler.toml)
   "routes": [{ "pattern": "ai.vants.cc", "custom_domain": true }],
   "assets": {
