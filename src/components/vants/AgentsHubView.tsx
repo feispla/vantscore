@@ -5,12 +5,16 @@ import {
   BrainCircuit,
   Database,
   Gauge,
+  Layers,
   ListChecks,
   Pause,
   Play,
   Radio,
   ShieldCheck,
   Sparkles,
+  Terminal,
+  Waypoints,
+  Zap,
 } from 'lucide-react';
 import type { AiTaskRecord, EngineMode, TaskRequest } from '../../types/vantsCore';
 import type { AgentRunLog } from '../../core/repository';
@@ -118,6 +122,7 @@ export function AgentsHubView({
   onOpenTab,
 }: AgentsHubViewProps) {
   const pendingCount = tasks.filter((t) => t.status === 'pending_approval').length;
+  const approvedCount = tasks.filter((t) => t.status === 'approved').length;
   const failedRuns = runs.filter((r) => r.status === 'failed').length;
   const avgConfidence =
     runs.length > 0 ? runs.reduce((sum, r) => sum + r.confidence, 0) / runs.length : 0;
@@ -141,88 +146,189 @@ export function AgentsHubView({
 
   return (
     <div className="space-y-5">
-      {/* ── Cabecera: Centro de Agentes IA ─────────────────────────── */}
-      <section className="vants-glass-panel rounded-2xl border border-red-900/40 overflow-hidden vants-hero-scan">
-        <div className="px-5 sm:px-7 py-5 flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-4 min-w-0">
-            <div className="w-12 h-12 rounded-xl bg-zinc-950 border border-red-500/50 p-2 shadow-lg shadow-red-950/50 shrink-0">
-              <BrainCircuit className="w-full h-full text-red-500" aria-hidden="true" />
+      {/* ── Hero: Central de Agentes ─────────────────────────────── */}
+      <section className="vants-glass-panel rounded-2xl border border-zinc-800/90 overflow-hidden">
+        <div className="grid lg:grid-cols-[1.25fr_1fr] gap-6 p-6 sm:p-8">
+          <div className="flex flex-col justify-center gap-5 min-w-0">
+            <div className="flex items-center gap-3">
+              <div className="w-12 h-12 rounded-xl bg-zinc-950 border border-red-500/50 p-2 shadow-lg shadow-red-950/50">
+                <img src="/vants-logo.png" alt="VANTS AI" className="w-full h-full object-contain" />
+              </div>
+              <div className="min-w-0">
+                <h2 className="text-3xl sm:text-4xl font-bold tracking-tight text-zinc-50 vants-hero-title">
+                  VANTS <span className="text-red-500">AI</span>
+                </h2>
+                <p className="font-mono text-[11px] text-red-400/90 mt-0.5 tracking-wider uppercase">
+                  Central de Agentes · ai.vants.cc
+                </p>
+              </div>
             </div>
-            <div className="min-w-0">
-              <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-zinc-50 vants-hero-title">
-                Centro de Agentes IA
-              </h2>
-              <p className="text-xs text-zinc-400 mt-0.5">
-                6 agentes trabajando en colaboración · Orquestación automática
-              </p>
-            </div>
-          </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <span
-              className={`inline-flex flex-col items-start rounded-lg border px-3 py-1.5 ${
-                agentsPaused
-                  ? 'bg-amber-500/10 border-amber-500/40'
-                  : 'bg-emerald-500/10 border-emerald-500/40'
-              }`}
-            >
-              <span
-                className={`inline-flex items-center gap-1.5 text-xs font-semibold ${
-                  agentsPaused ? 'text-amber-300' : 'text-emerald-300'
-                }`}
+            <p className="text-sm sm:text-[15px] text-zinc-300 leading-relaxed max-w-xl">
+              Núcleo operativo de agentes de IA para esports: <strong className="text-zinc-100">6 agentes
+              especializados</strong> en formación, un orquestador que clasifica y enruta cada orden,
+              herramientas verificadas y <strong className="text-zinc-100">aprobación humana obligatoria
+              (HITL)</strong> antes de que nada salga al público.
+            </p>
+
+            <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+              <span className="inline-flex items-center gap-1.5 rounded-md bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-1 text-emerald-300">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                6/6 AGENTES ONLINE
+              </span>
+              <span className="inline-flex items-center gap-1.5 rounded-md bg-zinc-900/90 border border-zinc-800 px-2.5 py-1 text-zinc-300">
+                <Waypoints className="w-3.5 h-3.5 text-sky-400" aria-hidden="true" />
+                Motor: <span className="text-zinc-100">{engineMode}</span>
+              </span>
+              <span className="inline-flex items-center gap-1.5 rounded-md bg-zinc-900/90 border border-zinc-800 px-2.5 py-1 text-zinc-300">
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
+                App Check Enterprise
+              </span>
+              <span className="inline-flex items-center gap-1.5 rounded-md bg-amber-500/10 border border-amber-500/30 px-2.5 py-1 text-amber-300">
+                <ListChecks className="w-3.5 h-3.5" aria-hidden="true" />
+                HITL obligatorio
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => onOpenChat()}
+                className="inline-flex items-center gap-2 rounded-lg bg-[#DC2626] hover:bg-[#B91C1C] px-4 py-2.5 text-sm font-semibold text-white transition-colors shadow-lg shadow-red-950/40 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-400"
               >
-                <span
-                  className={`w-1.5 h-1.5 rounded-full ${agentsPaused ? 'bg-amber-400' : 'bg-emerald-400 animate-pulse'}`}
-                  aria-hidden="true"
-                />
-                {agentsPaused ? 'Agentes en pausa' : 'Operación Autónoma'}
-              </span>
-              <span className="font-mono text-[9px] text-zinc-500 uppercase tracking-wider">
-                {agentsPaused ? 'Despacho bloqueado' : `Modo ${engineMode === 'firebase_ai_logic' ? 'híbrido' : 'gateway'}`}
-              </span>
-            </span>
-
-            <span className="hidden sm:inline-flex flex-col items-start rounded-lg border border-zinc-800 bg-zinc-900/80 px-3 py-1.5">
-              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
-                <Gauge className="w-3.5 h-3.5 text-red-400" aria-hidden="true" />
-                {avgLatency > 0 ? `${avgLatency} ms` : '—'}
-              </span>
-              <span className="font-mono text-[9px] text-zinc-500 uppercase tracking-wider">Latencia media</span>
-            </span>
-
-            <span className="hidden sm:inline-flex flex-col items-start rounded-lg border border-zinc-800 bg-zinc-900/80 px-3 py-1.5">
-              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
-                <ListChecks className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
-                {pendingCount} HITL
-              </span>
-              <span className="font-mono text-[9px] text-zinc-500 uppercase tracking-wider">Cola de revisión</span>
-            </span>
-
-            <button
-              type="button"
-              onClick={onPauseToggle}
-              className={`inline-flex items-center gap-2 rounded-lg px-4 py-2.5 text-sm font-semibold transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-400 ${
-                agentsPaused
-                  ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
-                  : 'bg-[#DC2626] hover:bg-[#B91C1C] text-white shadow-lg shadow-red-950/40'
-              }`}
-            >
-              {agentsPaused ? (
-                <Play className="w-4 h-4" aria-hidden="true" />
-              ) : (
-                <Pause className="w-4 h-4" aria-hidden="true" />
-              )}
-              {agentsPaused ? 'Reactivar Agentes' : 'Pausar Agentes'}
-            </button>
+                <Bot className="w-4 h-4" aria-hidden="true" />
+                Hablar con VANTS AI
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenTab('command')}
+                className="inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-900 hover:border-zinc-500 px-4 py-2.5 text-sm font-medium text-zinc-200 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-500"
+              >
+                <Terminal className="w-4 h-4" aria-hidden="true" />
+                Nueva orden
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenTab('architecture')}
+                className="inline-flex items-center gap-2 rounded-lg border border-zinc-800 bg-transparent hover:bg-zinc-900 px-4 py-2.5 text-sm font-medium text-zinc-400 hover:text-zinc-200 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-500"
+              >
+                <Layers className="w-4 h-4" aria-hidden="true" />
+                Arquitectura
+              </button>
+            </div>
           </div>
+
+          {/* Radar de la matriz de agentes (visual puro, CSS) */}
+          <div className="hidden lg:flex items-center justify-center" aria-hidden="true">
+            <div className="vants-radar relative w-64 h-64 rounded-full">
+              <div className="absolute inset-6 rounded-full border border-zinc-800/80" />
+              <div className="absolute inset-14 rounded-full border border-zinc-800/60" />
+              <div className="absolute inset-0 rounded-full border border-red-500/25" />
+              <div className="vants-radar-sweep absolute inset-0 rounded-full" />
+              <div className="absolute inset-0 flex items-center justify-center">
+                <div className="w-12 h-12 rounded-xl bg-zinc-950 border border-red-500/50 p-2">
+                  <img src="/vants-logo.png" alt="" className="w-full h-full object-contain" />
+                </div>
+              </div>
+              {VANTS_AGENTS.map((agent, index) => {
+                const angle = (index * 60 - 90) * (Math.PI / 180);
+                const x = 50 + Math.cos(angle) * 43;
+                const y = 50 + Math.sin(angle) * 43;
+                return (
+                  <div
+                    key={agent.id}
+                    className="absolute -translate-x-1/2 -translate-y-1/2 group"
+                    style={{ left: `${x}%`, top: `${y}%` }}
+                    title={agent.name}
+                  >
+                    <span
+                      className="block w-2.5 h-2.5 rounded-full animate-pulse"
+                      style={{ backgroundColor: agent.accentHex, boxShadow: `0 0 12px ${agent.accentHex}` }}
+                    />
+                    <span className="absolute left-1/2 -translate-x-1/2 mt-1.5 font-mono text-[9px] text-zinc-500 whitespace-nowrap opacity-0 group-hover:opacity-100 transition-opacity">
+                      {agent.name.replace('Agent', '')}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        {/* Tira de KPIs operativos */}
+        <div className="border-t border-zinc-800/90 grid grid-cols-2 sm:grid-cols-5 divide-x divide-y sm:divide-y-0 divide-zinc-800/80 bg-black/30">
+          {[
+            { label: 'Órdenes totales', value: String(tasks.length), icon: Activity },
+            { label: 'Pendientes HITL', value: String(pendingCount), icon: Zap, highlight: pendingCount > 0 },
+            { label: 'Aprobadas', value: String(approvedCount), icon: ShieldCheck },
+            { label: 'Reportes scouting', value: String(reportsCount), icon: Bot },
+            { label: 'Eventos ingestados', value: String(eventsCount), icon: Radio },
+          ].map((kpi) => (
+            <div key={kpi.label} className="px-4 py-3 flex items-center gap-3 min-w-0">
+              <kpi.icon
+                className={`w-4 h-4 shrink-0 ${kpi.highlight ? 'text-amber-400' : 'text-zinc-500'}`}
+                aria-hidden="true"
+              />
+              <div className="min-w-0">
+                <div
+                  className={`text-lg font-bold leading-none tabular-nums ${
+                    kpi.highlight ? 'text-amber-300' : 'text-zinc-100'
+                  }`}
+                >
+                  {kpi.value}
+                </div>
+                <div className="text-[10px] font-mono uppercase tracking-wide text-zinc-500 truncate">
+                  {kpi.label}
+                </div>
+              </div>
+            </div>
+          ))}
         </div>
       </section>
 
       {/* ── Tarjetas neón de los 6 agentes ──────────────────────────── */}
       <section aria-labelledby="hub-agents-heading">
-        <h3 id="hub-agents-heading" className="sr-only">
-          Estado de los 6 agentes
-        </h3>
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+          <div>
+            <h3 id="hub-agents-heading" className="text-lg font-bold text-zinc-50">
+              Estado de los 6 agentes
+            </h3>
+            <p className="text-xs text-zinc-500 mt-0.5">
+              Métricas reales del motor: operaciones ejecutadas, confianza y última actividad por agente.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-mono ${
+                agentsPaused
+                  ? 'bg-amber-500/10 border-amber-500/40 text-amber-300'
+                  : 'bg-emerald-500/10 border-emerald-500/40 text-emerald-300'
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${agentsPaused ? 'bg-amber-400' : 'bg-emerald-400 animate-pulse'}`}
+                aria-hidden="true"
+              />
+              {agentsPaused ? 'AGENTES EN PAUSA' : '6/6 AGENTES EN LÍNEA'}
+            </span>
+            <button
+              type="button"
+              onClick={onPauseToggle}
+              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors cursor-pointer ${
+                agentsPaused
+                  ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                  : 'bg-[#DC2626] hover:bg-[#B91C1C] text-white'
+              }`}
+            >
+              {agentsPaused ? (
+                <Play className="w-3.5 h-3.5" aria-hidden="true" />
+              ) : (
+                <Pause className="w-3.5 h-3.5" aria-hidden="true" />
+              )}
+              {agentsPaused ? 'Reactivar Agentes' : 'Pausar Agentes'}
+            </button>
+          </div>
+        </div>
         <div className="grid grid-cols-2 md:grid-cols-3 2xl:grid-cols-6 gap-3">
           {VANTS_AGENTS.map((agent) => {
             const agentRuns = runs.filter((r) => r.agentId === agent.id);
