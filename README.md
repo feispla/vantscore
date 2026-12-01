@@ -1,5 +1,7 @@
 # VANTS Core — Esports AI Orchestrator
 
+> **Repositorio oficial del núcleo de IA de VANTS GAMES.** Sustituye a `VANTSGAMES/VANTS-nucleoAI` (archivado / solo lectura). Se publica en **https://ai.vants.cc** (Worker `vants-ai`) con cada push a `main` mediante [`.github/workflows/deploy-vants-ai.yml`](./.github/workflows/deploy-vants-ai.yml).
+
 Plataforma multi-agente de 4 capas para operaciones competitivas de esports construida con **React + TypeScript + Vite**, backend **Express (`Gateway Seguro`)** y servicios nativos de **Firebase** (Authentication, Cloud Firestore, App Check con reCAPTCHA Enterprise y Firebase AI Logic).
 
 ## Arquitectura del Proyecto
