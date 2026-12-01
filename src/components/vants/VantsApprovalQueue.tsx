@@ -1,13 +1,15 @@
 import { useState } from 'react';
 import { AlertTriangle, CheckCircle2, Clock, Filter, Wrench, XCircle } from 'lucide-react';
 import type { AgentDomain, AiTaskRecord, ApprovalStatus } from '../../types/vantsCore';
-import type { ApprovalDecision, ApprovalRequestRecord } from '../../core/repository';
+import type { AgentRunLog, ApprovalDecision, ApprovalRequestRecord } from '../../core/repository';
+import { AGENT_LABEL_BY_ID } from '../../core/contracts';
 
 interface VantsApprovalQueueProps {
   tasks: AiTaskRecord[];
   onDecision: (taskId: string, decision: 'approved' | 'rejected') => Promise<void>;
   actionRequests: ApprovalRequestRecord[];
   onActionDecision: (requestId: string, decision: ApprovalDecision) => Promise<boolean>;
+  executionRuns: (AgentRunLog & { id: string; timeLabel?: string })[];
 }
 
 type StatusFilter = 'all' | ApprovalStatus;
@@ -22,7 +24,13 @@ function agentTitle(domain: AgentDomain): string {
   return 'CommunityAgent';
 }
 
-export function VantsApprovalQueue({ tasks, onDecision, actionRequests, onActionDecision }: VantsApprovalQueueProps) {
+export function VantsApprovalQueue({
+  tasks,
+  onDecision,
+  actionRequests,
+  onActionDecision,
+  executionRuns,
+}: VantsApprovalQueueProps) {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [domainFilter, setDomainFilter] = useState<DomainFilter>('all');
   const [actionError, setActionError] = useState<string | null>(null);
@@ -221,6 +229,60 @@ export function VantsApprovalQueue({ tasks, onDecision, actionRequests, onAction
                   </div>
                 )}
               </article>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Historial de ejecución (agent_runs): una entrada por agente ejecutado */}
+      <section aria-labelledby="runs-heading" className="rounded-lg border border-zinc-800 bg-[#111114] p-4 space-y-3">
+        <div>
+          <h2 id="runs-heading" className="text-sm font-semibold text-zinc-100">
+            Historial de ejecución · agent_runs
+          </h2>
+          <p className="text-xs text-zinc-500 mt-0.5">
+            Últimas {executionRuns.length} ejecuciones individuales de agentes: modelo usado,
+            latencia y confianza registradas por el motor.
+          </p>
+        </div>
+
+        {executionRuns.length === 0 ? (
+          <p className="text-xs text-zinc-500 rounded-md border border-zinc-800/80 bg-[#09090B] px-3 py-2.5">
+            Sin ejecuciones registradas todavía. Cada orden que despaches genera aquí un registro
+            por agente (modelo, latencia y confianza).
+          </p>
+        ) : (
+          <div className="space-y-2">
+            {executionRuns.map((run) => (
+              <div
+                key={run.id}
+                className="rounded-md border border-zinc-800 bg-[#09090B] px-3 py-2.5 flex flex-wrap items-center gap-2"
+              >
+                <span className="font-mono text-[10px] px-2 py-0.5 rounded border border-zinc-700 bg-zinc-900 text-zinc-300">
+                  {AGENT_LABEL_BY_ID[run.agentId] ?? run.agentId}
+                </span>
+                <span
+                  className={`font-mono text-[10px] px-1.5 py-0.5 rounded border ${
+                    run.status === 'completed'
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                      : 'bg-red-500/15 border-red-500/40 text-red-300'
+                  }`}
+                >
+                  {run.status === 'completed' ? 'completado' : 'fallido'}
+                </span>
+                <span className="font-mono text-[10px] text-zinc-500 truncate max-w-[220px]">
+                  {run.modelUsed}
+                </span>
+                <span className="font-mono text-[10px] text-zinc-500 tabular-nums">
+                  {run.elapsedMs} ms · confianza {Math.round(run.confidence * 100)}%
+                </span>
+                {run.timeLabel && (
+                  <span className="font-mono text-[10px] text-zinc-600">{run.timeLabel}</span>
+                )}
+                <span className="text-[11px] text-zinc-400 truncate flex-1 min-w-[200px]">
+                  {run.summary}
+                </span>
+              </div>
             ))}
           </div>
         )}

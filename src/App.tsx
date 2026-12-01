@@ -78,11 +78,13 @@ import { VantsOrchestrator } from './core/orchestrator';
 import {
   FirestoreMissionRepository,
   LocalMissionRepository,
+  type AgentRunLog,
   type ApprovalDecision,
   type ApprovalRequestRecord,
   type MissionRepository,
 } from './core/repository';
 import { missionAgentSummaries, missionToLegacyExecution } from './core/legacy-mapper';
+import { isAgentId } from './core/contracts';
 import { VantsCompetitiveHubView } from './components/vants/VantsCompetitiveHubView';
 import { VantsMatchEventsView } from './components/vants/VantsMatchEventsView';
 import { VantsOmniPlatformView } from './components/vants/VantsOmniPlatformView';
@@ -255,6 +257,7 @@ function VantsCoreApp() {
   const orchestratorRef = useRef<VantsOrchestrator | null>(null);
   const [missionRepo, setMissionRepo] = useState<MissionRepository | null>(null);
   const [actionRequests, setActionRequests] = useState<ApprovalRequestRecord[]>([]);
+  const [agentRuns, setAgentRuns] = useState<(AgentRunLog & { id: string; timeLabel?: string })[]>([]);
 
   useEffect(() => {
     const repo: MissionRepository = firebaseUser
@@ -263,6 +266,7 @@ function VantsCoreApp() {
     orchestratorRef.current = new VantsOrchestrator(repo, new FirebaseAiLogicModelGateway());
     setMissionRepo(repo);
     setActionRequests([]);
+    setAgentRuns([]);
     return () => {
       orchestratorRef.current = null;
     };
@@ -306,6 +310,45 @@ function VantsCoreApp() {
       () => {
         // Sin las reglas nuevas desplegadas, la sección queda vacía sin romper la app.
         setActionRequests([]);
+      }
+    );
+    return () => unsub();
+  }, [firebaseUser]);
+
+  // Historial de ejecución (agent_runs): una entrada por cada agente ejecutado.
+  useEffect(() => {
+    if (!firebaseUser) {
+      setAgentRuns([]);
+      return;
+    }
+    const uid = firebaseUser.uid;
+    const runsQuery = query(collection(db, 'agent_runs'), where('ownerUid', '==', uid));
+    const unsub = onSnapshot(
+      runsQuery,
+      (snap) => {
+        const docs = snap.docs
+          .map((d) => {
+            const data = d.data();
+            return {
+              id: d.id,
+              taskId: String(data.taskId ?? ''),
+              agentId: isAgentId(data.agentId) ? data.agentId : 'scout',
+              status: data.status === 'failed' ? ('failed' as const) : ('completed' as const),
+              summary: String(data.summary ?? ''),
+              elapsedMs: Number(data.elapsedMs) || 0,
+              modelUsed: String(data.modelUsed ?? ''),
+              confidence: Number(data.confidence) || 0,
+              timeLabel: formatTimestampLabel(data.createdAt),
+              sortKey: getTimestampMillis(data.createdAt),
+            };
+          })
+          .sort((a, b) => b.sortKey - a.sortKey)
+          .slice(0, 15);
+        setAgentRuns(docs);
+      },
+      () => {
+        // Sin reglas desplegadas, el historial persistente queda vacío de forma segura.
+        setAgentRuns([]);
       }
     );
     return () => unsub();
@@ -674,6 +717,11 @@ function VantsCoreApp() {
     });
     if (missionRepo instanceof LocalMissionRepository) {
       setActionRequests([...missionRepo.approvals]);
+      setAgentRuns(
+        [...missionRepo.runs]
+          .slice(0, 15)
+          .map((run) => ({ ...run }))
+      );
     }
     return {
       execution: missionToLegacyExecution(outcome),
@@ -1174,6 +1222,7 @@ function VantsCoreApp() {
               onDecision={handleTaskDecision}
               actionRequests={actionRequests}
               onActionDecision={handleActionDecision}
+              executionRuns={agentRuns}
             />
           )}
 

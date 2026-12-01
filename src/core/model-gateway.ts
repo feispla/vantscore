@@ -203,7 +203,13 @@ export class MockModelGateway implements ModelGateway {
   public calls = 0;
   public failNext = 0;
 
-  constructor(private readonly responder: (request: ModelRequest) => unknown) {}
+  constructor(
+    private readonly responder: (request: ModelRequest) => unknown,
+    private readonly usage: { inputTokens: number; outputTokens: number } = {
+      inputTokens: 120,
+      outputTokens: 220,
+    }
+  ) {}
 
   async generate<T>(request: ModelRequest): Promise<ModelResponse<T>> {
     this.calls += 1;
@@ -214,8 +220,8 @@ export class MockModelGateway implements ModelGateway {
     await new Promise((resolve) => setTimeout(resolve, 1));
     return {
       output: this.responder(request) as T,
-      inputTokens: 120,
-      outputTokens: 220,
+      inputTokens: this.usage.inputTokens,
+      outputTokens: this.usage.outputTokens,
       model: 'mock-model',
       elapsedMs: 5,
     };

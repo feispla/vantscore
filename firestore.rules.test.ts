@@ -736,3 +736,88 @@ test('rules file declara las 4 colecciones del motor multiagente con guardas end
   assert.match(rulesText, /existing\(\)\.status == 'pending'/);
   assert.match(rulesText, /incoming\(\)\.decidedByUid == request\.auth\.uid/);
 });
+
+/* ============================================================
+   agent_messages y agent_memory (mirrored rule validators)
+   ============================================================ */
+
+const ENGINE_ACTORS = [...AGENT_ID_VALUES, 'orchestrator'];
+
+function isEngineActor(value: unknown): boolean {
+  return typeof value === 'string' && value.length >= 1 && value.length <= 32 && ENGINE_ACTORS.includes(value);
+}
+
+function isValidAgentMessageRule(data: Record<string, unknown>, auth: MockAuth): boolean {
+  const requiredKeys = ['ownerUid', 'taskId', 'fromAgentId', 'toAgentId', 'content', 'createdAt', 'updatedAt'];
+  const keys = Object.keys(data);
+  if (!requiredKeys.every((k) => keys.includes(k)) || !keys.every((k) => requiredKeys.includes(k))) return false;
+  if (!isValidEngineOwner(data, auth)) return false;
+  if (!isValidIdField(data.taskId)) return false;
+  if (!isEngineActor(data.fromAgentId)) return false;
+  if (!isEngineActor(data.toAgentId)) return false;
+  if (typeof data.content !== 'string' || data.content.length < 1 || data.content.length > 4000) return false;
+  return typeof data.createdAt === 'number' && typeof data.updatedAt === 'number';
+}
+
+function isValidAgentMemoryRule(data: Record<string, unknown>, auth: MockAuth): boolean {
+  const requiredKeys = ['ownerUid', 'taskId', 'agentId', 'summary', 'confidence', 'createdAt', 'updatedAt'];
+  const keys = Object.keys(data);
+  if (!requiredKeys.every((k) => keys.includes(k)) || !keys.every((k) => requiredKeys.includes(k))) return false;
+  if (!isValidEngineOwner(data, auth)) return false;
+  if (!isValidIdField(data.taskId)) return false;
+  if (!isEngineAgentId(data.agentId)) return false;
+  if (typeof data.summary !== 'string' || data.summary.length < 1 || data.summary.length > 2000) return false;
+  if (typeof data.confidence !== 'number' || data.confidence < 0 || data.confidence > 1) return false;
+  return typeof data.createdAt === 'number' && typeof data.updatedAt === 'number';
+}
+
+const VALID_AGENT_MESSAGE: Record<string, unknown> = {
+  ownerUid: 'user_alice',
+  taskId: 'task_001',
+  fromAgentId: 'scout',
+  toAgentId: 'intel',
+  content: 'Hallazgos del analisis de talento para el torneo VANTS Masters.',
+  createdAt: SERVER_TIME,
+  updatedAt: SERVER_TIME,
+};
+
+const VALID_AGENT_MEMORY: Record<string, unknown> = {
+  ownerUid: 'user_alice',
+  taskId: 'task_001',
+  agentId: 'scout',
+  summary: 'Evaluacion historica: ViperX#LATAM con score 88.5 y riesgo LAN.',
+  confidence: 0.88,
+  createdAt: SERVER_TIME,
+  updatedAt: SERVER_TIME,
+};
+
+test('agent_messages / agent_memory: create-only, owner-scoped y actores validos', () => {
+  const auth = { uid: 'user_alice', email_verified: true };
+  assert.equal(isValidAgentMessageRule(VALID_AGENT_MESSAGE, auth), true);
+  assert.equal(isValidAgentMemoryRule(VALID_AGENT_MEMORY, auth), true);
+  // Escritura cruzada denegada
+  assert.equal(isValidAgentMessageRule(VALID_AGENT_MESSAGE, { uid: 'user_attacker', email_verified: true }), false);
+  assert.equal(isValidAgentMemoryRule(VALID_AGENT_MEMORY, { uid: 'user_attacker', email_verified: true }), false);
+  // Campo fantasma denegado
+  assert.equal(isValidAgentMessageRule({ ...VALID_AGENT_MESSAGE, isAdmin: true }, auth), false);
+  // Actor desconocido denegado (solo agentes + orchestrator)
+  assert.equal(
+    isValidAgentMessageRule({ ...VALID_AGENT_MESSAGE, fromAgentId: 'superadmin' }, auth),
+    false
+  );
+  // Agente desconocido denegado en memoria
+  assert.equal(
+    isValidAgentMemoryRule({ ...VALID_AGENT_MEMORY, agentId: 'superadmin' }, auth),
+    false
+  );
+  // Contenido desbordado denegado
+  assert.equal(
+    isValidAgentMessageRule({ ...VALID_AGENT_MESSAGE, content: 'X'.repeat(4001) }, auth),
+    false
+  );
+  // Confianza fuera de rango denegada
+  assert.equal(
+    isValidAgentMemoryRule({ ...VALID_AGENT_MEMORY, confidence: -0.1 }, auth),
+    false
+  );
+});

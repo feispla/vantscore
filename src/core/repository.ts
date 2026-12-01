@@ -12,10 +12,14 @@
  * persistencia nunca pierda el resultado de la misión.
  */
 import {
+  collection,
   doc,
+  getDocs,
+  query,
   runTransaction,
   serverTimestamp,
   setDoc,
+  where,
 } from 'firebase/firestore';
 import { db } from '../firebase';
 import { buildFirestoreSafeId } from '../utils/vantsCoreEngine';
@@ -55,6 +59,22 @@ export interface ToolAuditLog {
 
 export type ApprovalDecision = 'approved' | 'rejected';
 
+export interface AgentMessageRecord {
+  id: string;
+  taskId: string;
+  fromAgentId: string;
+  toAgentId: string;
+  content: string;
+}
+
+export interface AgentMemoryRecord {
+  id: string;
+  taskId: string;
+  agentId: string;
+  summary: string;
+  confidence: number;
+}
+
 export interface ApprovalRequestRecord {
   id: string;
   taskId: string;
@@ -79,6 +99,9 @@ export interface MissionRepository {
   logAgentRun(entry: Omit<AgentRunLog, 'id'>): Promise<RepoWriteResult>;
   logUsage(entry: Omit<UsageLog, 'id'>): Promise<RepoWriteResult>;
   logTool(entry: Omit<ToolAuditLog, 'id'>): Promise<RepoWriteResult>;
+  logAgentMessage(entry: Omit<AgentMessageRecord, 'id'>): Promise<RepoWriteResult>;
+  logAgentMemory(entry: Omit<AgentMemoryRecord, 'id'>): Promise<RepoWriteResult>;
+  getAgentMemories(agentId: string, limit: number): Promise<AgentMemoryRecord[]>;
   createApprovalRequest(
     entry: Omit<ApprovalRequestRecord, 'id' | 'status' | 'createdAtLabel'>
   ): Promise<RepoWriteResult>;
@@ -96,6 +119,8 @@ export class LocalMissionRepository implements MissionRepository {
   public runs: AgentRunLog[] = [];
   public usage: UsageLog[] = [];
   public tools: ToolAuditLog[] = [];
+  public messages: AgentMessageRecord[] = [];
+  public memories: AgentMemoryRecord[] = [];
   public approvals: ApprovalRequestRecord[] = [];
   private seq = 0;
 
@@ -120,6 +145,27 @@ export class LocalMissionRepository implements MissionRepository {
     const id = this.nextId('tool');
     this.tools.unshift({ ...entry, id });
     return { ok: true, id };
+  }
+
+  async logAgentMessage(entry: Omit<AgentMessageRecord, 'id'>): Promise<RepoWriteResult> {
+    const id = this.nextId('msg');
+    this.messages.unshift({ ...entry, id });
+    return { ok: true, id };
+  }
+
+  async logAgentMemory(entry: Omit<AgentMemoryRecord, 'id'>): Promise<RepoWriteResult> {
+    // Idempotencia: la misma memoria (misma tarea + agente) no se duplica.
+    const existing = this.memories.find((m) => m.taskId === entry.taskId && m.agentId === entry.agentId);
+    if (existing) {
+      return { ok: true, id: existing.id };
+    }
+    const id = this.nextId('mem');
+    this.memories.unshift({ ...entry, id });
+    return { ok: true, id };
+  }
+
+  async getAgentMemories(agentId: string, limit: number): Promise<AgentMemoryRecord[]> {
+    return this.memories.filter((m) => m.agentId === agentId).slice(0, limit);
   }
 
   async createApprovalRequest(
@@ -195,6 +241,45 @@ export class FirestoreMissionRepository implements MissionRepository {
 
   logTool(entry: Omit<ToolAuditLog, 'id'>): Promise<RepoWriteResult> {
     return this.createDoc('agent_tool_logs', 'tool', { ...entry, argsJson: entry.argsJson.slice(0, 1500) });
+  }
+
+  logAgentMessage(entry: Omit<AgentMessageRecord, 'id'>): Promise<RepoWriteResult> {
+    return this.createDoc('agent_messages', 'msg', { ...entry, content: entry.content.slice(0, 4000) });
+  }
+
+  logAgentMemory(entry: Omit<AgentMemoryRecord, 'id'>): Promise<RepoWriteResult> {
+    return this.createDoc('agent_memory', 'mem', {
+      ...entry,
+      summary: entry.summary.slice(0, 2000),
+    });
+  }
+
+  async getAgentMemories(agentId: string, limit: number): Promise<AgentMemoryRecord[]> {
+    try {
+      const snap = await getDocs(
+        query(
+          collection(db, 'agent_memory'),
+          where('ownerUid', '==', this.ownerUid),
+          where('agentId', '==', agentId)
+        )
+      );
+      const docs = snap.docs
+        .map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            taskId: String(data.taskId ?? ''),
+            agentId: String(data.agentId ?? agentId),
+            summary: String(data.summary ?? ''),
+            confidence: Number(data.confidence) || 0,
+          } satisfies AgentMemoryRecord;
+        })
+        .slice(0, limit);
+      return docs;
+    } catch {
+      // Sin las reglas nuevas desplegadas, la memoria queda vacía de forma segura.
+      return [];
+    }
   }
 
   createApprovalRequest(

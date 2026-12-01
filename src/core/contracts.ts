@@ -59,6 +59,12 @@ export interface AgentContext {
   input: Record<string, unknown>;
   /** Acciones HITL ya aprobadas (id); habilita la ejecución autorizada de esa herramienta concreta. */
   approvedActionIds?: string[];
+  /** Hallazgos de agentes que ejecutaron antes en la misma misión (colaboración híbrida). */
+  previousFindings?: { agentId: AgentId; summary: string; confidence: number }[];
+  /** Memoria individual del agente (últimas evaluaciones históricas relevantes). */
+  agentMemories?: string[];
+  /** Señal de cancelación de la misión (AbortSignal). */
+  signal?: AbortSignal;
 }
 
 export interface AgentToolTraceEntry {
@@ -106,6 +112,8 @@ export interface MissionResult {
   selectedAgents: AgentId[];
   completedAgents: AgentId[];
   failedAgents: string[];
+  /** Agentes no ejecutados por cancelación o presupuesto de tokens agotado. */
+  skippedAgents: string[];
   results: AgentResult[];
   consolidatedSummary: string;
   proposedActions: ProposedAction[];
@@ -114,6 +122,8 @@ export interface MissionResult {
   reasoning: string;
   priority: number;
   fellBackToDeterministic: boolean;
+  cancelled: boolean;
+  tokenUsage: { inputTokens: number; outputTokens: number };
 }
 
 export const AGENT_DOMAIN_BY_ID: Record<AgentId, LegacyAgentDomain> = {

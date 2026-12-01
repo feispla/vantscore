@@ -421,6 +421,52 @@ service cloud.firestore {
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
+    function isValidEngineActor(actorId) {
+      return actorId is string
+        && actorId.size() >= 1
+        && actorId.size() <= 32
+        && actorId in ['scout', 'tactics', 'sponsor', 'community', 'platform_ops', 'intel', 'orchestrator'];
+    }
+
+    function isValidAgentMessage(data) {
+      return data.keys().hasAll([
+          'ownerUid', 'taskId', 'fromAgentId', 'toAgentId', 'content', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'taskId', 'fromAgentId', 'toAgentId', 'content', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && isValidId(data.taskId)
+        && isValidEngineActor(data.fromAgentId)
+        && isValidEngineActor(data.toAgentId)
+        && data.content is string
+        && data.content.size() >= 1
+        && data.content.size() <= 4000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAgentMemory(data) {
+      return data.keys().hasAll([
+          'ownerUid', 'taskId', 'agentId', 'summary', 'confidence', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'taskId', 'agentId', 'summary', 'confidence', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && isValidId(data.taskId)
+        && isValidAgentIdRef(data.agentId)
+        && data.summary is string
+        && data.summary.size() >= 1
+        && data.summary.size() <= 2000
+        && data.confidence is number
+        && data.confidence >= 0
+        && data.confidence <= 1
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
     // Collection 1: /users/{uid} — strictly private per-owner profile
     match /users/{uid} {
       allow get: if isSignedIn() && isValidId(uid) && isOwner(uid);
@@ -694,6 +740,54 @@ service cloud.firestore {
 
       allow delete: if isVerifiedUser()
         && isValidId(requestId)
+        && existing().ownerUid == request.auth.uid;
+    }
+    // Collection 10: /agent_messages/{messageId} - colaboracion entre agentes (create-only)
+    match /agent_messages/{messageId} {
+      allow get: if isSignedIn()
+        && isValidId(messageId)
+        && resource != null
+        && existing().ownerUid == request.auth.uid;
+
+      allow list: if isSignedIn()
+        && existing().ownerUid == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(messageId)
+        && isValidAgentMessage(incoming())
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if false;
+
+      allow delete: if isVerifiedUser()
+        && isValidId(messageId)
+        && existing().ownerUid == request.auth.uid;
+    }
+
+    // Collection 11: /agent_memory/{memoryId} - memoria individual por agente
+    // (create-only; el propio agente lee sus ultimas entradas al ejecutarse)
+    match /agent_memory/{memoryId} {
+      allow get: if isSignedIn()
+        && isValidId(memoryId)
+        && resource != null
+        && existing().ownerUid == request.auth.uid;
+
+      allow list: if isSignedIn()
+        && existing().ownerUid == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(memoryId)
+        && isValidAgentMemory(incoming())
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if false;
+
+      allow delete: if isVerifiedUser()
+        && isValidId(memoryId)
         && existing().ownerUid == request.auth.uid;
     }
   }

@@ -455,6 +455,36 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerUid", "taskId", "actionId", "tool", "label", "argumentsJson", "risk", "status", "createdAt", "updatedAt"]
+    },
+    "AgentMessageRecord": {
+      "title": "AgentMessageRecord",
+      "description": "Entrega colaborativa entre agentes de una misma mision (handoff), create-only.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string" },
+        "taskId": { "type": "string" },
+        "fromAgentId": { "type": "string", "description": "Agente origen (scout..intel u orchestrator)." },
+        "toAgentId": { "type": "string", "description": "Agente destino (scout..intel u orchestrator)." },
+        "content": { "type": "string", "description": "Hallazgo entregado (max 4000)." },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "taskId", "fromAgentId", "toAgentId", "content", "createdAt", "updatedAt"]
+    },
+    "AgentMemoryRecord": {
+      "title": "AgentMemoryRecord",
+      "description": "Memoria individual por agente: evaluaciones historicas que se inyectan en futuras misiones.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string" },
+        "taskId": { "type": "string" },
+        "agentId": { "type": "string", "enum": ["scout", "tactics", "sponsor", "community", "platform_ops", "intel"] },
+        "summary": { "type": "string", "description": "Hallazgo a recordar (max 2000)." },
+        "confidence": { "type": "number", "description": "Confianza 0-1." },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "taskId", "agentId", "summary", "confidence", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -493,6 +523,14 @@
     "/approval_requests/{requestId}": {
       "schema": { "$ref": "#/entities/ApprovalRequestRecord" },
       "description": "Solicitudes HITL por accion concreta con transicion unica pending -> approved|rejected verificada en reglas y transaccion."
+    },
+    "/agent_messages/{messageId}": {
+      "schema": { "$ref": "#/entities/AgentMessageRecord" },
+      "description": "Comunicacion y entregas entre agentes de una mision; creacion unica por el propietario."
+    },
+    "/agent_memory/{memoryId}": {
+      "schema": { "$ref": "#/entities/AgentMemoryRecord" },
+      "description": "Memoria contextual por organizacion y agente; creacion unica, lectura solo del propietario."
     }
   }
 }

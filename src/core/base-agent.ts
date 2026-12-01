@@ -85,8 +85,14 @@ export abstract class BaseAgent {
   }
 
   async execute(context: AgentContext, input: Record<string, unknown>): Promise<AgentResult> {
+    if (context.signal?.aborted) {
+      throw new Error('ABORTED');
+    }
     const start = Date.now();
     const prep = this.prepareTools(context, input);
+    if (context.signal?.aborted) {
+      throw new Error('ABORTED');
+    }
 
     let output: Record<string, unknown> = {};
     let modelUsed = 'fallback-deterministic';
@@ -106,7 +112,14 @@ export abstract class BaseAgent {
           game: context.game ?? null,
           availableTools,
           toolData: prep.data,
-          instrucciones: 'Devuelve únicamente el JSON del esquema. Español latinoamericano.',
+          hallazgosPrevios: (context.previousFindings ?? []).map((f) => ({
+            agente: f.agentId,
+            resumen: f.summary.slice(0, 800),
+            confianza: f.confidence,
+          })),
+          memoriaPropia: (context.agentMemories ?? []).slice(0, 3),
+          instrucciones:
+            'Devuelve únicamente el JSON del esquema. Español latinoamericano. Usa los hallazgos previos de otros agentes para colaborar y tu memoria propia para mantener coherencia; no repitas su trabajo.',
         },
         outputSchema: agentOutputSchema(this.id),
         maxOutputTokens: 3000,

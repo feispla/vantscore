@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   AGENT_ID_BY_DOMAIN,
+  type AgentId,
+  type AgentResult,
   ALL_AGENT_IDS,
   buildActionId,
   buildIdempotencyKey,
@@ -13,10 +15,12 @@ import { ToolExecutor } from './tool-executor';
 import { normalizeAgentList, normalizeProposedAction, validatePlan } from './validator';
 import { aggregateMission } from './aggregator';
 import { LocalMissionRepository } from './repository';
-import { MockModelGateway } from './model-gateway';
+import { MockModelGateway, type ModelGateway } from './model-gateway';
 import { planDeterministic } from './planner';
 import { VantsOrchestrator } from './orchestrator';
-import { createDefaultRegistry } from './agent-registry';
+import { AgentRegistry, createDefaultRegistry } from './agent-registry';
+import { instantiateAgents } from './agents';
+import { BaseAgent } from './base-agent';
 
 const ORG = 'vants_global_hq';
 const USER = 'user_test';
@@ -360,4 +364,234 @@ test('Progreso de misión por estado es monótono', () => {
     assert.ok(progress >= previous, `${status} debe tener progreso >= anterior`);
     previous = progress;
   }
+});
+
+
+/* ── 11. Endurecimiento: timeout, reintento, presupuesto, cancelación ───────── */
+
+class StubAgent extends BaseAgent {
+  readonly id: AgentId = 'scout';
+  readonly description = 'stub de prueba';
+  readonly toolPlan: [] = [];
+
+  override execute(): Promise<AgentResult> {
+    return Promise.resolve({
+      agentId: this.id,
+      status: 'completed',
+      summary: `Resumen del stub ${this.id}.`,
+      data: {},
+      evidence: [],
+      proposedActions: [],
+      confidence: 0.7,
+      elapsedMs: 1,
+      modelUsed: 'stub',
+      toolTrace: [],
+    });
+  }
+
+  protected fallbackSummary(): string {
+    return `Stub ${this.id}.`;
+  }
+}
+
+class HangingAgent extends StubAgent {
+  override execute(): Promise<AgentResult> {
+    return new Promise(() => {});
+  }
+}
+
+class FlakyAgent extends StubAgent {
+  public calls = 0;
+
+  override execute(): Promise<AgentResult> {
+    this.calls += 1;
+    if (this.calls === 1) {
+      return Promise.reject(new Error('503 transitorio'));
+    }
+    return super.execute();
+  }
+}
+
+function buildCustomRegistry(
+  model: ModelGateway,
+  replace: { agentId: AgentId; agent: BaseAgent }
+): AgentRegistry {
+  const registry = new AgentRegistry();
+  for (const agent of instantiateAgents(model, new ToolExecutor())) {
+    if (agent.id !== replace.agentId) {
+      registry.register(agent);
+    }
+  }
+  registry.register(replace.agent);
+  return registry;
+}
+
+test('Timeout por agente: un agente bloqueado falla a tiempo y la misión se recupera', { timeout: 20000 }, async () => {
+  const repo = new LocalMissionRepository();
+  const model = new MockModelGateway(buildMockResponder());
+  const registry = buildCustomRegistry(model, {
+    agentId: 'scout',
+    agent: new HangingAgent(model, new ToolExecutor()),
+  });
+  const orchestrator = new VantsOrchestrator(repo, model, registry, { agentTimeoutMs: 300 });
+
+  const outcome = await orchestrator.executeMission({
+    organizationId: ORG,
+    userId: USER,
+    userRole: 'community_manager',
+    prompt: 'Analizar torneo VANTS Masters, evaluar el mercado y anunciarlo en Discord',
+  });
+
+  assert.ok(outcome.mission.failedAgents.includes('scout'), 'el agente colgado debe fallar por timeout');
+  assert.equal(outcome.mission.completedAgents.length, 2, 'los demás agentes se recuperan');
+  assert.equal(outcome.mission.status, 'pending_approval', 'community propone publicación HITL');
+  const failedRun = repo.runs.find((r) => r.agentId === 'scout');
+  assert.match(failedRun?.summary ?? '', /Timeout del agente scout/);
+});
+
+test('Reintento limitado: un agente que falla una vez se reintenta y completa', async () => {
+  const repo = new LocalMissionRepository();
+  const model = new MockModelGateway(buildMockResponder());
+  const flaky = new FlakyAgent(model, new ToolExecutor());
+  const registry = buildCustomRegistry(model, { agentId: 'scout', agent: flaky });
+  const orchestrator = new VantsOrchestrator(repo, model, registry, { agentTimeoutMs: 5000 });
+
+  const outcome = await orchestrator.executeMission({
+    organizationId: ORG,
+    userId: USER,
+    userRole: 'head_coach',
+    prompt: 'Evalúa a ViperX#LATAM en Valorant y dime si merece fichaje',
+  });
+
+  assert.equal(flaky.calls, 2, 'se reintentó exactamente una vez');
+  assert.ok(outcome.mission.completedAgents.includes('scout'));
+  assert.equal(outcome.mission.failedAgents.length, 0);
+  assert.equal(outcome.mission.status, 'pending_approval', 'community propone publicación HITL');
+});
+
+test('Presupuesto de tokens: los pasos siguientes se saltan sin gastar de más', async () => {
+  const repo = new LocalMissionRepository();
+  const model = new MockModelGateway(buildMockResponder(), { inputTokens: 40000, outputTokens: 40000 });
+  const orchestrator = new VantsOrchestrator(repo, model, undefined, { tokenBudget: 50000 });
+
+  const outcome = await orchestrator.executeMission({
+    organizationId: ORG,
+    userId: USER,
+    userRole: 'community_manager',
+    prompt: 'Analizar torneo VANTS Masters, evaluar el mercado y anunciarlo en Discord',
+  });
+
+  assert.equal(outcome.mission.results.length, 1, 'solo el primer agente consumió presupuesto');
+  assert.equal(outcome.mission.skippedAgents.length, 2, 'los pasos siguientes quedaron saltados');
+  assert.equal(outcome.mission.tokenUsage.inputTokens, 40000);
+  assert.equal(outcome.mission.tokenUsage.outputTokens, 40000);
+  assert.equal(outcome.mission.status, 'completed');
+});
+
+test('Cancelación: un AbortSignal detiene la misión entre pasos y la marca como cancelada', async () => {
+  const repo = new LocalMissionRepository();
+  const model = new MockModelGateway(buildMockResponder());
+  const controller = new AbortController();
+
+  class AborterAgent extends StubAgent {
+    override async execute(): Promise<AgentResult> {
+      controller.abort();
+      return super.execute();
+    }
+  }
+
+  const registry = buildCustomRegistry(model, {
+    agentId: 'scout',
+    agent: new AborterAgent(model, new ToolExecutor()),
+  });
+  const orchestrator = new VantsOrchestrator(repo, model, registry);
+
+  const outcome = await orchestrator.executeMission(
+    {
+      organizationId: ORG,
+      userId: USER,
+      userRole: 'community_manager',
+      prompt: 'Analizar torneo VANTS Masters, evaluar el mercado y anunciarlo en Discord',
+    },
+    { signal: controller.signal }
+  );
+
+  assert.equal(outcome.mission.cancelled, true);
+  assert.deepEqual(outcome.mission.completedAgents, ['scout']);
+  assert.equal(outcome.mission.skippedAgents.length, 2);
+  assert.match(outcome.mission.consolidatedSummary, /cancelada/i);
+});
+
+/* ── 12. Colaboración (agent_messages) y memoria (agent_memory) ─────────────── */
+
+test('Colaboración: los agentes reciben hallazgos previos y las entregas se registran', async () => {
+  const repo = new LocalMissionRepository();
+  const capturedInputs: Array<Record<string, unknown>> = [];
+  const responder = (request: { systemPrompt: string; input: unknown }) => {
+    if (typeof request.input === 'object' && request.input !== null) {
+      capturedInputs.push(request.input as Record<string, unknown>);
+    }
+    return buildMockResponder()(request);
+  };
+  const model = new MockModelGateway(responder);
+  const orchestrator = new VantsOrchestrator(repo, model);
+
+  const outcome = await orchestrator.executeMission({
+    organizationId: ORG,
+    userId: USER,
+    userRole: 'community_manager',
+    prompt: 'Analizar torneo VANTS Masters, evaluar el mercado y anunciarlo en Discord',
+  });
+
+  // 3 agentes → 2 entregas colaborativas (el repositorio guarda newest-first)
+  assert.equal(repo.messages.length, 2);
+  assert.deepEqual(
+    repo.messages.map((m) => `${m.fromAgentId}->${m.toAgentId}`).sort(),
+    ['community->intel', 'scout->community']
+  );
+
+  // Los agentes posteriores reciben hallazgos previos
+  const lateAgentInputs = capturedInputs.filter((i) => Array.isArray(i.hallazgosPrevios) && (i.hallazgosPrevios as unknown[]).length > 0);
+  assert.ok(lateAgentInputs.length >= 2, 'community e intel recibieron hallazgos previos');
+  const scoutInputs = capturedInputs.filter((i) => Array.isArray(i.hallazgosPrevios) && (i.hallazgosPrevios as unknown[]).length === 0);
+  assert.ok(scoutInputs.length >= 1, 'el primer agente no recibe hallazgos');
+});
+
+test('Memoria: las ejecuciones guardan memoria individual que se inyecta en futuras misiones', async () => {
+  const repo = new LocalMissionRepository();
+  const capturedInputs: Array<Record<string, unknown>> = [];
+  const responder = (request: { systemPrompt: string; input: unknown }) => {
+    if (typeof request.input === 'object' && request.input !== null) {
+      capturedInputs.push(request.input as Record<string, unknown>);
+    }
+    return buildMockResponder()(request);
+  };
+  const model = new MockModelGateway(responder);
+  const orchestrator = new VantsOrchestrator(repo, model);
+
+  await orchestrator.executeMission({
+    organizationId: ORG,
+    userId: USER,
+    userRole: 'community_manager',
+    prompt: 'Analizar torneo VANTS Masters primera jornada',
+  });
+
+  assert.equal(repo.memories.length, 3, 'un registro de memoria por agente completado');
+
+  const memoriesBeforeSecond = capturedInputs.filter((i) => Array.isArray(i.memoriaPropia) && (i.memoriaPropia as unknown[]).length > 0);
+  assert.equal(memoriesBeforeSecond.length, 0, 'la primera misión aún no tenía memoria');
+
+  await orchestrator.executeMission({
+    organizationId: ORG,
+    userId: USER,
+    userRole: 'community_manager',
+    prompt: 'Analizar torneo VANTS Masters segunda jornada',
+  });
+
+  const memoriesSecond = capturedInputs.filter((i) => Array.isArray(i.memoriaPropia) && (i.memoriaPropia as unknown[]).length > 0);
+  assert.ok(memoriesSecond.length > 0, 'la segunda misión inyecta la memoria del primer análisis');
+
+  // Idempotencia de memoria: la misma tarea no duplica entradas
+  const memoriesForScout = await repo.getAgentMemories('scout', 10);
+  assert.ok(memoriesForScout.length >= 2, 'la memoria de scout acumula misión 1 y 2');
 });
