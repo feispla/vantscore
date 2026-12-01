@@ -17,6 +17,7 @@ import {
   type Timestamp,
 } from 'firebase/firestore';
 import {
+  Bell,
   Bot,
   Crosshair,
   Globe,
@@ -27,6 +28,7 @@ import {
   Menu,
   Plus,
   Radio,
+  Search,
   Shield,
   Terminal,
   Trophy,
@@ -45,6 +47,7 @@ import {
   ensureVantsAppCheck,
   executeRecaptchaAction,
   executeRecaptchaLoginCheck,
+  getRecaptchaEnterpriseSiteKey,
   vantsFirebaseAiOrchestrator,
 } from './services/vantsFirebaseAi';
 import type {
@@ -107,7 +110,7 @@ interface NavItem {
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { id: 'agentes', label: 'Agentes · Hub', sectionTitle: 'VANTS AI · Central de Agentes' },
+  { id: 'agentes', label: 'Centro de Agentes', sectionTitle: 'VANTS AI · Centro de Agentes IA' },
   { id: 'command', label: 'Centro de mando', sectionTitle: 'Centro de mando · VantsOrchestrator' },
   { id: 'approvals', label: 'Cola de aprobaciones', sectionTitle: 'Cola Human-in-the-Loop' },
   { id: 'scouting', label: 'Scouting Reports', sectionTitle: 'Scouting Reports · ScoutAgent' },
@@ -258,6 +261,15 @@ function VantsCoreApp() {
   const [missionRepo, setMissionRepo] = useState<MissionRepository | null>(null);
   const [actionRequests, setActionRequests] = useState<ApprovalRequestRecord[]>([]);
   const [agentRuns, setAgentRuns] = useState<(AgentRunLog & { id: string; timeLabel?: string })[]>([]);
+  const [agentsPaused, setAgentsPaused] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [tokenStats, setTokenStats] = useState<{ total: number; lastModel: string; series: number[] }>({
+    total: 0,
+    lastModel: '',
+    series: [],
+  });
+  const [memoryCount, setMemoryCount] = useState(0);
+  const [appCheckConfigured] = useState(() => getRecaptchaEnterpriseSiteKey() !== '');
 
   useEffect(() => {
     const repo: MissionRepository = firebaseUser
@@ -352,6 +364,50 @@ function VantsCoreApp() {
       }
     );
     return () => unsub();
+  }, [firebaseUser]);
+
+  // Costes de IA (ai_usage) y memoria de agentes (agent_memory) — degradan sin reglas nuevas.
+  useEffect(() => {
+    if (!firebaseUser) {
+      setTokenStats({ total: 0, lastModel: '', series: [] });
+      setMemoryCount(0);
+      return;
+    }
+    const uid = firebaseUser.uid;
+    const usageQuery = query(collection(db, 'ai_usage'), where('ownerUid', '==', uid));
+    const unsubUsage = onSnapshot(
+      usageQuery,
+      (snap) => {
+        const entries = snap.docs
+          .map((d) => {
+            const data = d.data();
+            return {
+              model: String(data.model ?? ''),
+              tokens: (Number(data.inputTokens) || 0) + (Number(data.outputTokens) || 0),
+              sortKey: getTimestampMillis(data.createdAt),
+            };
+          })
+          .sort((a, b) => b.sortKey - a.sortKey);
+        setTokenStats({
+          total: entries.reduce((sum, e) => sum + e.tokens, 0),
+          lastModel: entries[0]?.model ?? '',
+          series: entries.slice(0, 12).map((e) => e.tokens),
+        });
+      },
+      () => {
+        setTokenStats({ total: 0, lastModel: '', series: [] });
+      }
+    );
+    const memoryQuery = query(collection(db, 'agent_memory'), where('ownerUid', '==', uid));
+    const unsubMemory = onSnapshot(
+      memoryQuery,
+      (snap) => setMemoryCount(snap.size),
+      () => setMemoryCount(0)
+    );
+    return () => {
+      unsubUsage();
+      unsubMemory();
+    };
   }, [firebaseUser]);
 
 
@@ -722,6 +778,13 @@ function VantsCoreApp() {
           .slice(0, 15)
           .map((run) => ({ ...run }))
       );
+      const usage = [...missionRepo.usage];
+      setTokenStats({
+        total: usage.reduce((sum, u) => sum + (u.inputTokens ?? 0) + (u.outputTokens ?? 0), 0),
+        lastModel: usage[0]?.model ?? '',
+        series: usage.slice(0, 12).map((u) => (u.inputTokens ?? 0) + (u.outputTokens ?? 0)),
+      });
+      setMemoryCount(missionRepo.memories.length);
     }
     return {
       execution: missionToLegacyExecution(outcome),
@@ -762,6 +825,10 @@ function VantsCoreApp() {
   }
 
   async function handleDispatchTask(request: TaskRequest) {
+    if (agentsPaused) {
+      setDispatchError('⛔ Agentes en pausa. Reactívalos desde el Centro de Agentes.');
+      return;
+    }
     setIsDispatching(true);
     setDispatchError(null);
     try {
@@ -783,6 +850,9 @@ function VantsCoreApp() {
   }
 
   async function handleChatSend(request: TaskRequest): Promise<ChatSendResult> {
+    if (agentsPaused) {
+      return { ok: false, message: '⛔ Agentes en pausa. Reactívalos desde el Centro de Agentes.' };
+    }
     try {
       const { execution, mission } = await runExecution(request);
       await persistExecution(request, execution);
@@ -988,10 +1058,10 @@ function VantsCoreApp() {
           </div>
           <div className="min-w-0">
             <div className="text-sm font-bold tracking-tight text-zinc-50 leading-none">
-              VANTS AI
+              VANTS Core
             </div>
             <div className="text-[11px] font-mono text-red-400/90 mt-1 truncate">
-              Central de Agentes · 6-Agent Orchestrator
+              Multi-Agent Orchestrator
             </div>
           </div>
         </div>
@@ -1015,6 +1085,13 @@ function VantsCoreApp() {
                     {renderNavIcon(item.id)}
                   </span>
                   <span className="truncate">{item.label}</span>
+                  {item.id === 'agentes' && (
+                    <span
+                      className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse shrink-0"
+                      aria-hidden="true"
+                      title="Agentes en vivo"
+                    />
+                  )}
                 </span>
                 {item.id === 'approvals' && pendingCount > 0 && (
                   <span className="font-mono text-xs font-semibold text-amber-400 tabular-nums">
@@ -1026,7 +1103,16 @@ function VantsCoreApp() {
           })}
         </nav>
 
-        <div className="p-4 border-t border-zinc-800/80 space-y-1 text-xs">
+        <div className="p-4 border-t border-zinc-800/80 space-y-2 text-xs">
+          <div className="rounded-lg border border-zinc-800 bg-[#09090B] px-3 py-2.5 space-y-1">
+            <div className="flex items-center gap-1.5 font-medium text-emerald-300">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" aria-hidden="true" />
+              Sistema operativo
+            </div>
+            <div className="font-mono text-[10px] text-zinc-500">
+              Última actividad: {agentRuns[0]?.timeLabel ?? tasks[0]?.createdAtLabel ?? '—'}
+            </div>
+          </div>
           <div className="font-mono uppercase text-zinc-500">Persistencia Firestore</div>
           <div className="font-medium text-zinc-200 truncate">
             {firebaseUser ? firebaseUser.email ?? 'Usuario autenticado' : 'Sesión local (vista previa)'}
@@ -1051,7 +1137,7 @@ function VantsCoreApp() {
                 <div className="w-8 h-8 rounded-lg bg-zinc-950 border border-red-500/40 p-1 flex items-center justify-center">
                   <img src="/vants-logo.png" alt="VANTS" className="w-full h-full object-contain" />
                 </div>
-                <span className="text-sm font-bold text-zinc-50">VANTS AI</span>
+                <span className="text-sm font-bold text-zinc-50">VANTS Core</span>
               </div>
               <button
                 type="button"
@@ -1102,7 +1188,7 @@ function VantsCoreApp() {
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Clean 3-Zone Top Bar */}
         <header className="h-16 border-b border-zinc-800 bg-[#111114] px-4 sm:px-6 flex items-center justify-between gap-4 sticky top-0 z-30">
-          <div className="flex items-center gap-3 min-w-0">
+          <div className="flex items-center gap-3 min-w-0 flex-1">
             <button
               type="button"
               aria-label="Abrir navegación"
@@ -1111,9 +1197,38 @@ function VantsCoreApp() {
             >
               <Menu className="w-5 h-5" aria-hidden="true" />
             </button>
-            <h1 className="text-sm sm:text-base font-semibold text-zinc-100 truncate">
-              {currentNav.sectionTitle}
-            </h1>
+            {activeTab !== 'agentes' && (
+              <h1 className="text-sm sm:text-base font-semibold text-zinc-100 truncate hidden sm:block">
+                {currentNav.sectionTitle}
+              </h1>
+            )}
+            <div className="hidden md:flex items-center gap-2 rounded-md border border-zinc-800 bg-[#09090B] px-3 py-2 flex-1 max-w-md min-w-0">
+              <Search className="w-3.5 h-3.5 text-zinc-500 shrink-0" aria-hidden="true" />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Buscar en VANTS Core..."
+                aria-label="Buscar en VANTS Core"
+                className="bg-transparent text-xs text-zinc-200 placeholder:text-zinc-600 focus:outline-none flex-1 min-w-0"
+              />
+              <kbd className="hidden lg:inline font-mono text-[9px] text-zinc-600 border border-zinc-800 rounded px-1">
+                ⌘K
+              </kbd>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveTab('approvals')}
+              aria-label={`Cola HITL: ${pendingCount} pendientes`}
+              className="relative p-2 rounded-md border border-zinc-800 bg-[#09090B] text-zinc-400 hover:text-zinc-100 transition-colors cursor-pointer shrink-0"
+            >
+              <Bell className="w-4 h-4" aria-hidden="true" />
+              {pendingCount > 0 && (
+                <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] rounded-full bg-[#DC2626] text-white text-[9px] font-bold grid place-items-center px-1">
+                  {pendingCount}
+                </span>
+              )}
+            </button>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
@@ -1170,6 +1285,13 @@ function VantsCoreApp() {
               eventsCount={events.length}
               engineMode={engineMode}
               isDispatching={isDispatching}
+              agentsPaused={agentsPaused}
+              onPauseToggle={() => setAgentsPaused((prev) => !prev)}
+              appCheckConfigured={appCheckConfigured}
+              runs={agentRuns}
+              tokenStats={tokenStats}
+              memoryCount={memoryCount}
+              searchQuery={searchQuery}
               onQuickDispatch={(request) => void handleDispatchTask(request)}
               onOpenChat={handleOpenChat}
               onOpenTab={(tab) => {

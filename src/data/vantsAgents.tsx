@@ -42,8 +42,8 @@ export const VANTS_AGENTS: VantsAgentSpec[] = [
     tools: ['fetchPlayerTelemetry'],
     quickPrompt:
       'Evalúa telemetría de scouting para el roster principal de VALORANT y propón 2 fichajes con bajo riesgo.',
-    accentHex: '#34d399',
-    accentClasses: 'text-emerald-400 border-emerald-500/30 bg-emerald-500/10',
+    accentHex: '#ef4444',
+    accentClasses: 'text-red-400 border-red-500/30 bg-red-500/10',
     icon: Radar,
   },
   {
@@ -58,8 +58,8 @@ export const VANTS_AGENTS: VantsAgentSpec[] = [
     tools: ['simulateMatchupPlan'],
     quickPrompt:
       'Diseña plan de veto de mapas y counter-strat anti-operador para el próximo BO3 competitivo.',
-    accentHex: '#ef4444',
-    accentClasses: 'text-red-400 border-red-500/30 bg-red-500/10',
+    accentHex: '#22c55e',
+    accentClasses: 'text-green-400 border-green-500/30 bg-green-500/10',
     icon: Crosshair,
   },
   {
@@ -74,8 +74,8 @@ export const VANTS_AGENTS: VantsAgentSpec[] = [
     tools: ['calculateSponsorRoi'],
     quickPrompt:
       'Calcula proyección de EMV USD para el torneo mensual VANTS y propone paquete de activación para sponsors.',
-    accentHex: '#fbbf24',
-    accentClasses: 'text-amber-400 border-amber-500/30 bg-amber-500/10',
+    accentHex: '#a855f7',
+    accentClasses: 'text-purple-400 border-purple-500/30 bg-purple-500/10',
     icon: DollarSign,
   },
   {
@@ -90,8 +90,8 @@ export const VANTS_AGENTS: VantsAgentSpec[] = [
     tools: ['publishDiscordAlert'],
     quickPrompt:
       'Redacta anuncio bilingüe ES/EN para Discord anunciando apertura de inscripciones del circuito VANTS.',
-    accentHex: '#818cf8',
-    accentClasses: 'text-indigo-400 border-indigo-500/30 bg-indigo-500/10',
+    accentHex: '#3b82f6',
+    accentClasses: 'text-blue-400 border-blue-500/30 bg-blue-500/10',
     icon: MessageSquare,
   },
   {
@@ -106,8 +106,8 @@ export const VANTS_AGENTS: VantsAgentSpec[] = [
     tools: ['inspectPlatformBlueprint'],
     quickPrompt:
       'Audita estado de sincronización entre vants.cc, VANTS Launcher PC y App Android con alertas HITL.',
-    accentHex: '#38bdf8',
-    accentClasses: 'text-sky-400 border-sky-500/30 bg-sky-500/10',
+    accentHex: '#f97316',
+    accentClasses: 'text-orange-400 border-orange-500/30 bg-orange-500/10',
     icon: Globe,
   },
   {
@@ -122,8 +122,8 @@ export const VANTS_AGENTS: VantsAgentSpec[] = [
     tools: ['benchmarkCompetitors'],
     quickPrompt:
       'Genera informe de inteligencia competitiva sobre tendencias del meta actual y ventaja táctica VANTS.',
-    accentHex: '#e879f9',
-    accentClasses: 'text-fuchsia-400 border-fuchsia-500/30 bg-fuchsia-500/10',
+    accentHex: '#06b6d4',
+    accentClasses: 'text-cyan-400 border-cyan-500/30 bg-cyan-500/10',
     icon: Sparkles,
   },
 ];

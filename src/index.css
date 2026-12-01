@@ -185,3 +185,48 @@
     animation: none;
   }
 }
+
+/* ============ Centro de Agentes IA (mockup futurista) ============ */
+
+.vants-neon-card {
+  background: linear-gradient(165deg, rgba(22, 22, 28, 0.92), rgba(11, 11, 14, 0.96));
+  transition: transform 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.vants-neon-card:hover {
+  transform: translateY(-2px);
+  border-color: color-mix(in srgb, var(--va, #ef4444) 60%, transparent);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--va, #ef4444) 25%, transparent),
+    0 10px 32px -12px color-mix(in srgb, var(--va, #ef4444) 45%, transparent);
+}
+
+.vants-neon-card::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: radial-gradient(ellipse 60% 30% at 50% -10%, color-mix(in srgb, var(--va, #ef4444) 14%, transparent), transparent 70%);
+}
+
+.vants-neon-card {
+  position: relative;
+  border-color: color-mix(in srgb, var(--va, #ef4444) 30%, #27272a);
+}
+
+.vants-donut {
+  box-shadow: 0 0 18px -6px rgba(34, 197, 94, 0.5);
+}
+
+.vants-hero-scan {
+  position: relative;
+}
+
+.vants-hero-scan::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent 0%, rgba(220, 38, 38, 0.06) 50%, transparent 100%);
+}
