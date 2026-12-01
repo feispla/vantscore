@@ -73,6 +73,16 @@ import { VantsCommandCenter } from './components/vants/VantsCommandCenter';
 import { SixAgentMatrixHud } from './components/vants/SixAgentMatrixHud';
 import { AgentsHubView } from './components/vants/AgentsHubView';
 import { VantsAiChat, type ChatSendResult } from './components/vants/VantsAiChat';
+import { FirebaseAiLogicModelGateway } from './core/model-gateway';
+import { VantsOrchestrator } from './core/orchestrator';
+import {
+  FirestoreMissionRepository,
+  LocalMissionRepository,
+  type ApprovalDecision,
+  type ApprovalRequestRecord,
+  type MissionRepository,
+} from './core/repository';
+import { missionAgentSummaries, missionToLegacyExecution } from './core/legacy-mapper';
 import { VantsCompetitiveHubView } from './components/vants/VantsCompetitiveHubView';
 import { VantsMatchEventsView } from './components/vants/VantsMatchEventsView';
 import { VantsOmniPlatformView } from './components/vants/VantsOmniPlatformView';
@@ -192,6 +202,8 @@ function VantsCoreApp() {
   const [chatOpen, setChatOpen] = useState(false);
   const [chatInitialAgentId, setChatInitialAgentId] = useState<string | null>(null);
 
+
+
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
@@ -238,6 +250,67 @@ function VantsCoreApp() {
     });
     return () => unsub();
   }, []);
+
+  // Motor multiagente real (Fase 1): un orquestador por sesión con su repositorio.
+  const orchestratorRef = useRef<VantsOrchestrator | null>(null);
+  const [missionRepo, setMissionRepo] = useState<MissionRepository | null>(null);
+  const [actionRequests, setActionRequests] = useState<ApprovalRequestRecord[]>([]);
+
+  useEffect(() => {
+    const repo: MissionRepository = firebaseUser
+      ? new FirestoreMissionRepository(firebaseUser.uid)
+      : new LocalMissionRepository();
+    orchestratorRef.current = new VantsOrchestrator(repo, new FirebaseAiLogicModelGateway());
+    setMissionRepo(repo);
+    setActionRequests([]);
+    return () => {
+      orchestratorRef.current = null;
+    };
+  }, [firebaseUser]);
+
+  // Solicitudes HITL por acción (solo sesión autenticada; requiere desplegar
+  // firestore.rules con las colecciones del motor — sin reglas nuevas queda
+  // desactivado de forma segura).
+  useEffect(() => {
+    if (!firebaseUser) {
+      setActionRequests([]);
+      return;
+    }
+    const uid = firebaseUser.uid;
+    const requestsQuery = query(collection(db, 'approval_requests'), where('ownerUid', '==', uid));
+    const unsub = onSnapshot(
+      requestsQuery,
+      (snap) => {
+        const docs = snap.docs
+          .map((d) => {
+            const data = d.data();
+            const statusRaw = data.status === 'approved' ? 'approved' : data.status === 'rejected' ? 'rejected' : 'pending';
+            return {
+              id: d.id,
+              taskId: String(data.taskId ?? ''),
+              actionId: String(data.actionId ?? ''),
+              tool: String(data.tool ?? ''),
+              label: String(data.label ?? data.tool ?? 'Acción'),
+              argumentsJson: String(data.argumentsJson ?? '{}'),
+              risk: (
+                data.risk === 'low' || data.risk === 'high' ? data.risk : 'medium'
+              ) as ApprovalRequestRecord['risk'],
+              status: statusRaw as ApprovalRequestRecord['status'],
+              createdAtLabel: formatTimestampLabel(data.createdAt),
+              decidedByUid: typeof data.decidedByUid === 'string' ? data.decidedByUid : undefined,
+            } satisfies ApprovalRequestRecord;
+          })
+          .sort((a, b) => (a.status === 'pending' ? -1 : 1) - (b.status === 'pending' ? -1 : 1));
+        setActionRequests(docs);
+      },
+      () => {
+        // Sin las reglas nuevas desplegadas, la sección queda vacía sin romper la app.
+        setActionRequests([]);
+      }
+    );
+    return () => unsub();
+  }, [firebaseUser]);
+
 
   useEffect(() => {
     window.scrollTo(0, 0);
@@ -585,9 +658,39 @@ function VantsCoreApp() {
     }
   }
 
-  async function runExecution(request: TaskRequest): Promise<VantsExecutionResult> {
+  async function runMissionEngine(
+    request: TaskRequest
+  ): Promise<{ execution: VantsExecutionResult; mission: ChatSendResult['mission'] }> {
+    if (!orchestratorRef.current) {
+      throw new Error('El motor multiagente se está inicializando; reintenta en unos segundos.');
+    }
+    const outcome = await orchestratorRef.current.executeMission({
+      organizationId: request.organizationId,
+      userId: firebaseUser?.uid ?? 'local_preview',
+      userRole: request.userRole,
+      prompt: request.prompt,
+      targetPlatform: request.targetPlatform,
+      contextData: request.contextData,
+    });
+    if (missionRepo instanceof LocalMissionRepository) {
+      setActionRequests([...missionRepo.approvals]);
+    }
+    return {
+      execution: missionToLegacyExecution(outcome),
+      mission: {
+        mode: outcome.mission.mode,
+        confidence: outcome.mission.confidence,
+        approvalCount: outcome.approvalRequests.length,
+        agents: missionAgentSummaries(outcome).map((s) => ({ label: s.label, status: s.status })),
+      },
+    };
+  }
+
+  async function runExecution(
+    request: TaskRequest
+  ): Promise<{ execution: VantsExecutionResult; mission: ChatSendResult['mission'] }> {
     if (engineMode === 'firebase_ai_logic') {
-      return vantsFirebaseAiOrchestrator.execute(request);
+      return runMissionEngine(request);
     }
     const recaptcha = await executeRecaptchaAction('submit');
     const response = await fetch('/api/vants/dispatch', {
@@ -601,20 +704,20 @@ function VantsCoreApp() {
     const data = await parseJsonOrNull<VantsExecutionResult & { message?: string }>(response);
     if (!data) {
       // Static hosting (e.g. Cloudflare Pages / Firebase Hosting) serves index.html for /api/*;
-      // fall back seamlessly to Firebase AI Logic SDK directly from the client.
-      return vantsFirebaseAiOrchestrator.execute(request);
+      // run the real multi-agent engine directly from the client (deterministic fallback included).
+      return runMissionEngine(request);
     }
     if (!response.ok) {
       throw new Error(data.message ?? 'Error al despachar la solicitud en VANTS Core.');
     }
-    return data;
+    return { execution: data, mission: undefined };
   }
 
   async function handleDispatchTask(request: TaskRequest) {
     setIsDispatching(true);
     setDispatchError(null);
     try {
-      const execution = await runExecution(request);
+      const { execution } = await runExecution(request);
       await persistExecution(request, execution);
     } catch (err) {
       const message =
@@ -633,9 +736,9 @@ function VantsCoreApp() {
 
   async function handleChatSend(request: TaskRequest): Promise<ChatSendResult> {
     try {
-      const execution = await runExecution(request);
+      const { execution, mission } = await runExecution(request);
       await persistExecution(request, execution);
-      return { ok: true, execution };
+      return { ok: true, execution, mission };
     } catch (err) {
       return {
         ok: false,
@@ -645,6 +748,19 @@ function VantsCoreApp() {
             : 'No se pudo ejecutar la orden en el motor de agentes.',
       };
     }
+  }
+
+  async function handleActionDecision(
+    requestId: string,
+    decision: ApprovalDecision
+  ): Promise<boolean> {
+    const repo = missionRepo;
+    if (!repo) return false;
+    const result = await repo.decideApprovalRequest(requestId, decision, firebaseUser?.uid ?? 'local_preview');
+    if (result.ok && repo instanceof LocalMissionRepository) {
+      setActionRequests([...repo.approvals]);
+    }
+    return result.ok;
   }
 
   async function handleTriggerWebhook(payload: {
@@ -1053,7 +1169,12 @@ function VantsCoreApp() {
           )}
 
           {activeTab === 'approvals' && (
-            <VantsApprovalQueue tasks={tasks} onDecision={handleTaskDecision} />
+            <VantsApprovalQueue
+              tasks={tasks}
+              onDecision={handleTaskDecision}
+              actionRequests={actionRequests}
+              onActionDecision={handleActionDecision}
+            />
           )}
 
           {activeTab === 'scouting' && (

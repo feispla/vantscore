@@ -382,6 +382,79 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "AgentRunRecord": {
+      "title": "AgentRunRecord",
+      "description": "Ejecucion individual de un agente dentro de una mision, con modelo usado, latencia y confianza.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "description": "UID del propietario (request.auth.uid)." },
+        "taskId": { "type": "string", "description": "Mision a la que pertenece la ejecucion." },
+        "agentId": { "type": "string", "enum": ["scout", "tactics", "sponsor", "community", "platform_ops", "intel"] },
+        "status": { "type": "string", "enum": ["completed", "failed"] },
+        "summary": { "type": "string", "description": "Resumen del agente (max 4000)." },
+        "elapsedMs": { "type": "number", "description": "Duracion de la ejecucion en ms (0-600000)." },
+        "modelUsed": { "type": "string", "description": "Modelo o modo deterministico usado." },
+        "confidence": { "type": "number", "description": "Confianza 0-1." },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "taskId", "agentId", "status", "summary", "elapsedMs", "modelUsed", "confidence", "createdAt", "updatedAt"]
+    },
+    "AiUsageRecord": {
+      "title": "AiUsageRecord",
+      "description": "Consumo de tokens, modelo y latencia por ejecucion de agente (ai_usage).",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string" },
+        "taskId": { "type": "string" },
+        "agentId": { "type": "string", "enum": ["scout", "tactics", "sponsor", "community", "platform_ops", "intel"] },
+        "model": { "type": "string" },
+        "elapsedMs": { "type": "number" },
+        "inputTokens": { "type": ["integer", "null"] },
+        "outputTokens": { "type": ["integer", "null"] },
+        "fellBackToDeterministic": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "taskId", "agentId", "model", "elapsedMs", "inputTokens", "outputTokens", "fellBackToDeterministic", "createdAt", "updatedAt"]
+    },
+    "AgentToolLogRecord": {
+      "title": "AgentToolLogRecord",
+      "description": "Auditoria inmutable de invocaciones de herramientas: autorizadas y bloqueadas por permisos.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string" },
+        "taskId": { "type": "string" },
+        "agentId": { "type": "string", "enum": ["scout", "tactics", "sponsor", "community", "platform_ops", "intel"] },
+        "toolName": { "type": "string" },
+        "blocked": { "type": "boolean" },
+        "blockedReason": { "type": "string" },
+        "argsJson": { "type": "string", "description": "Argumentos saneados serializados (max 1500)." },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "taskId", "agentId", "toolName", "blocked", "blockedReason", "argsJson", "createdAt", "updatedAt"]
+    },
+    "ApprovalRequestRecord": {
+      "title": "ApprovalRequestRecord",
+      "description": "Solicitud HITL por accion concreta (tool + argumentos validados); transicion unica pending -> approved|rejected.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string" },
+        "taskId": { "type": "string" },
+        "actionId": { "type": "string", "description": "Identificador estable de la accion (tool + argumentos)." },
+        "tool": { "type": "string" },
+        "label": { "type": "string" },
+        "argumentsJson": { "type": "string", "description": "Argumentos validados serializados (max 2000)." },
+        "risk": { "type": "string", "enum": ["low", "medium", "high"] },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "decidedByUid": { "type": ["string", "null"], "description": "UID que decidio (solo en la transicion unica)." },
+        "decisionNote": { "type": ["string", "null"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "taskId", "actionId", "tool", "label", "argumentsJson", "risk", "status", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -404,6 +477,22 @@
     "/match_events/{eventId}": {
       "schema": { "$ref": "#/entities/MatchEventRecord" },
       "description": "Eventos de webhooks de torneos (Riot, Steam, Faceit, Twitch/YouTube, Discord) aislados por ownerUid."
+    },
+    "/agent_runs/{runId}": {
+      "schema": { "$ref": "#/entities/AgentRunRecord" },
+      "description": "Historial de ejecucion por agente y mision; creacion unica por el propietario, sin actualizaciones."
+    },
+    "/ai_usage/{usageId}": {
+      "schema": { "$ref": "#/entities/AiUsageRecord" },
+      "description": "Telemetria de consumo (tokens, latencia, modelo); creacion unica por el propietario."
+    },
+    "/agent_tool_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AgentToolLogRecord" },
+      "description": "Auditoria de herramientas con bloqueos least-privilege; creacion unica por el propietario."
+    },
+    "/approval_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/ApprovalRequestRecord" },
+      "description": "Solicitudes HITL por accion concreta con transicion unica pending -> approved|rejected verificada en reglas y transaccion."
     }
   }
 }

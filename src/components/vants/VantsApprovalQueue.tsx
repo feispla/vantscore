@@ -1,10 +1,13 @@
 import { useState } from 'react';
-import { CheckCircle2, Clock, Filter, Wrench, XCircle } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Clock, Filter, Wrench, XCircle } from 'lucide-react';
 import type { AgentDomain, AiTaskRecord, ApprovalStatus } from '../../types/vantsCore';
+import type { ApprovalDecision, ApprovalRequestRecord } from '../../core/repository';
 
 interface VantsApprovalQueueProps {
   tasks: AiTaskRecord[];
   onDecision: (taskId: string, decision: 'approved' | 'rejected') => Promise<void>;
+  actionRequests: ApprovalRequestRecord[];
+  onActionDecision: (requestId: string, decision: ApprovalDecision) => Promise<boolean>;
 }
 
 type StatusFilter = 'all' | ApprovalStatus;
@@ -19,9 +22,22 @@ function agentTitle(domain: AgentDomain): string {
   return 'CommunityAgent';
 }
 
-export function VantsApprovalQueue({ tasks, onDecision }: VantsApprovalQueueProps) {
+export function VantsApprovalQueue({ tasks, onDecision, actionRequests, onActionDecision }: VantsApprovalQueueProps) {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [domainFilter, setDomainFilter] = useState<DomainFilter>('all');
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const pendingActions = actionRequests.filter((r) => r.status === 'pending');
+  const decidedActions = actionRequests.filter((r) => r.status !== 'pending');
+
+  async function handleAction(requestId: string, decision: ApprovalDecision) {
+    const ok = await onActionDecision(requestId, decision);
+    if (!ok) {
+      setActionError('La decisión no se pudo consumir: puede que otra persona la haya registrado primero (transacción HITL).');
+    } else {
+      setActionError(null);
+    }
+  }
 
   const filtered = tasks.filter((task) => {
     if (statusFilter !== 'all' && task.status !== statusFilter) return false;
@@ -105,6 +121,110 @@ export function VantsApprovalQueue({ tasks, onDecision }: VantsApprovalQueueProp
           </div>
         </div>
       </div>
+
+      {/* Solicitudes HITL por acción (transacción: una decisión solo se consume una vez) */}
+      <section aria-labelledby="action-requests-heading" className="rounded-lg border border-zinc-800 bg-[#111114] p-4 space-y-3">
+        <div className="flex items-center justify-between gap-3 flex-wrap">
+          <div>
+            <h2 id="action-requests-heading" className="text-sm font-semibold text-zinc-100">
+              Solicitudes de acción · HITL por herramienta
+            </h2>
+            <p className="text-xs text-zinc-500 mt-0.5">
+              {pendingActions.length} pendiente{pendingActions.length === 1 ? '' : 's'} · {decidedActions.length} decidida{decidedActions.length === 1 ? '' : 's'} — aprobar autoriza esa herramienta concreta con esos argumentos validados.
+            </p>
+          </div>
+        </div>
+
+        {actionError && (
+          <div role="alert" className="rounded-md border border-amber-700/60 bg-amber-950/40 px-3 py-2 text-xs text-amber-200">
+            {actionError}
+          </div>
+        )}
+
+        {actionRequests.length === 0 ? (
+          <p className="text-xs text-zinc-500 rounded-md border border-zinc-800/80 bg-[#09090B] px-3 py-2.5">
+            Sin solicitudes de acción. Las misiones con publicaciones externas o cambios sensibles
+            generan solicitudes aquí, con la herramienta y los argumentos exactos que se autorizan.
+          </p>
+        ) : (
+          <div className="space-y-2.5">
+            {actionRequests.map((request) => (
+              <article
+                key={request.id}
+                className="rounded-md border border-zinc-800 bg-[#09090B] p-3.5 space-y-2.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
+                    <Wrench className="w-3.5 h-3.5 text-red-400" aria-hidden="true" />
+                    <span className="text-zinc-200 font-semibold">{request.label}</span>
+                    <code className="text-[11px] text-zinc-400">{request.tool}()</code>
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-semibold border ${
+                        request.risk === 'high'
+                          ? 'bg-red-500/15 border-red-500/40 text-red-300'
+                          : request.risk === 'medium'
+                            ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                            : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                      }`}
+                    >
+                      riesgo {request.risk}
+                    </span>
+                  </div>
+                  {request.status === 'pending' ? (
+                    <span className="inline-flex items-center gap-1 font-mono text-[10px] uppercase text-amber-400">
+                      <AlertTriangle className="w-3 h-3" aria-hidden="true" /> Pendiente
+                    </span>
+                  ) : (
+                    <span
+                      className={`inline-flex items-center gap-1 font-mono text-[10px] uppercase ${
+                        request.status === 'approved' ? 'text-emerald-400' : 'text-red-400'
+                      }`}
+                    >
+                      {request.status === 'approved' ? (
+                        <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
+                      ) : (
+                        <XCircle className="w-3 h-3" aria-hidden="true" />
+                      )}
+                      {request.status === 'approved' ? 'Aprobada' : 'Rechazada'}
+                    </span>
+                  )}
+                </div>
+
+                <pre className="max-h-28 overflow-auto rounded border border-zinc-800 bg-black/60 p-2 text-[10px] leading-relaxed text-zinc-400">
+                  {(() => {
+                    try {
+                      return JSON.stringify(JSON.parse(request.argumentsJson), null, 2);
+                    } catch {
+                      return request.argumentsJson;
+                    }
+                  })()}
+                </pre>
+
+                {request.status === 'pending' && (
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleAction(request.id, 'rejected')}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 hover:border-red-600 hover:text-red-300 px-3 py-1.5 text-[11px] font-semibold text-zinc-200 transition-colors cursor-pointer"
+                    >
+                      <XCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      Rechazar acción
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleAction(request.id, 'approved')}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 px-3 py-1.5 text-[11px] font-semibold text-white transition-colors cursor-pointer"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      Aprobar y autorizar
+                    </button>
+                  </div>
+                )}
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
 
       {filtered.length === 0 ? (
         <div className="rounded-lg border border-zinc-800 bg-[#111114] p-10 text-center text-sm text-zinc-400">

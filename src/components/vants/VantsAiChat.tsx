@@ -4,10 +4,18 @@ import type { ApprovalStatus, TaskRequest, VantsExecutionResult } from '../../ty
 import { VANTS_AGENTS, VANTS_GUIDE_FAQS, matchGuideFaq, getVantsAgentById } from '../../data/vantsAgents';
 import { MarkdownView } from '../MarkdownView';
 
+export interface ChatMissionSummary {
+  mode: string;
+  confidence: number;
+  approvalCount: number;
+  agents: { label: string; status: string }[];
+}
+
 export interface ChatSendResult {
   ok: boolean;
   execution?: VantsExecutionResult;
   message?: string;
+  mission?: ChatMissionSummary;
 }
 
 interface VantsAiChatProps {
@@ -25,6 +33,7 @@ interface ChatMessage {
   text: string;
   agentName?: string;
   accentHex?: string;
+  mission?: ChatMissionSummary;
   routing?: {
     domain: string;
     priority: number;
@@ -170,6 +179,7 @@ export function VantsAiChat({
     }
 
     const execution = result.execution;
+    const mission = result.mission;
     const firstTool = execution.toolTrace[0];
     setMessages((prev) => [
       ...prev,
@@ -179,6 +189,7 @@ export function VantsAiChat({
         text: execution.responseText,
         agentName: execution.agentName,
         accentHex: '#ef4444',
+        mission,
         routing: {
           domain: execution.decision.targetAgent,
           priority: execution.decision.priority,
@@ -292,6 +303,33 @@ export function VantsAiChat({
                     <span className="font-mono text-[9px] text-zinc-500">{message.timeLabel}</span>
                   </div>
                   <MarkdownView content={message.text} dark />
+                  {message.mission && message.mission.agents.length > 0 && (
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      <span className="rounded bg-sky-500/15 border border-sky-500/40 px-1.5 py-0.5 font-mono text-[9px] text-sky-300">
+                        {message.mission.mode === 'hybrid' ? 'Misión híbrida' : 'Agente único'}
+                      </span>
+                      {message.mission.agents.map((agent) => (
+                        <span
+                          key={agent.label}
+                          className={`rounded px-1.5 py-0.5 font-mono text-[9px] border ${
+                            agent.status === 'completed'
+                              ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                              : 'bg-red-500/15 border-red-500/40 text-red-300'
+                          }`}
+                        >
+                          {agent.label} {agent.status === 'completed' ? '✓' : '✗'}
+                        </span>
+                      ))}
+                      <span className="rounded bg-zinc-800/80 border border-zinc-700 px-1.5 py-0.5 font-mono text-[9px] text-zinc-300">
+                        confianza {Math.round(message.mission.confidence * 100)}%
+                      </span>
+                      {message.mission.approvalCount > 0 && (
+                        <span className="rounded bg-amber-500/15 border border-amber-500/40 px-1.5 py-0.5 font-mono text-[9px] text-amber-300">
+                          {message.mission.approvalCount} acción(es) en cola HITL
+                        </span>
+                      )}
+                    </div>
+                  )}
                   {message.routing && (
                     <div className="mt-2.5 rounded-lg border border-zinc-800 bg-black/40 px-2.5 py-2 space-y-1">
                       <div className="flex flex-wrap items-center gap-1.5 font-mono text-[9px]">

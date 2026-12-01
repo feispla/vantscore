@@ -477,3 +477,262 @@ test('rules file contains mandatory Eight Pillars guards for all 5 collections',
   assert.match(rulesText, /existsAfter\(\/databases\/\$\(database\)\/documents\/ai_tasks\/\$\(incoming\(\)\.taskId\)\)/);
   assert.match(rulesText, /affectedKeys\(\)\.hasOnly/);
 });
+
+/* ============================================================
+   Multi-agent engine collections (mirrored rule validators):
+   agent_runs, ai_usage, agent_tool_logs, approval_requests
+   ============================================================ */
+
+const AGENT_ID_VALUES = ['scout', 'tactics', 'sponsor', 'community', 'platform_ops', 'intel'];
+
+function isValidIdField(value: unknown): boolean {
+  return typeof value === 'string' && value.length >= 1 && value.length <= 128 && /^[a-zA-Z0-9_\-]+$/.test(value);
+}
+
+function isValidEngineOwner(data: Record<string, unknown>, auth: MockAuth): boolean {
+  return isValidIdField(data.ownerUid) && data.ownerUid === auth.uid;
+}
+
+function isEngineAgentId(value: unknown): boolean {
+  return typeof value === 'string' && AGENT_ID_VALUES.includes(value);
+}
+
+function isTokenCount(value: unknown): boolean {
+  return value === null || (typeof value === 'number' && value >= 0 && value <= 10_000_000);
+}
+
+function isValidAgentRunRule(data: Record<string, unknown>, auth: MockAuth): boolean {
+  return (
+    hasExactKeys(data, [
+      'ownerUid', 'taskId', 'agentId', 'status', 'summary',
+      'elapsedMs', 'modelUsed', 'confidence', 'createdAt', 'updatedAt',
+    ]) &&
+    isValidEngineOwner(data, auth) &&
+    isValidIdField(data.taskId) &&
+    isEngineAgentId(data.agentId) &&
+    (data.status === 'completed' || data.status === 'failed') &&
+    typeof data.summary === 'string' &&
+    data.summary.length >= 1 &&
+    data.summary.length <= 4000 &&
+    typeof data.elapsedMs === 'number' &&
+    data.elapsedMs >= 0 &&
+    data.elapsedMs <= 600000 &&
+    typeof data.modelUsed === 'string' &&
+    data.modelUsed.length >= 1 &&
+    data.modelUsed.length <= 80 &&
+    typeof data.confidence === 'number' &&
+    data.confidence >= 0 &&
+    data.confidence <= 1 &&
+    typeof data.createdAt === 'number' &&
+    typeof data.updatedAt === 'number'
+  );
+}
+
+function isValidAiUsageRule(data: Record<string, unknown>, auth: MockAuth): boolean {
+  return (
+    hasExactKeys(data, [
+      'ownerUid', 'taskId', 'agentId', 'model', 'elapsedMs',
+      'inputTokens', 'outputTokens', 'fellBackToDeterministic', 'createdAt', 'updatedAt',
+    ]) &&
+    isValidEngineOwner(data, auth) &&
+    isValidIdField(data.taskId) &&
+    isEngineAgentId(data.agentId) &&
+    typeof data.model === 'string' &&
+    data.model.length >= 1 &&
+    data.model.length <= 80 &&
+    typeof data.elapsedMs === 'number' &&
+    data.elapsedMs >= 0 &&
+    data.elapsedMs <= 600000 &&
+    isTokenCount(data.inputTokens) &&
+    isTokenCount(data.outputTokens) &&
+    typeof data.fellBackToDeterministic === 'boolean' &&
+    typeof data.createdAt === 'number' &&
+    typeof data.updatedAt === 'number'
+  );
+}
+
+function isValidToolLogRule(data: Record<string, unknown>, auth: MockAuth): boolean {
+  return (
+    hasExactKeys(data, [
+      'ownerUid', 'taskId', 'agentId', 'toolName', 'blocked',
+      'blockedReason', 'argsJson', 'createdAt', 'updatedAt',
+    ]) &&
+    isValidEngineOwner(data, auth) &&
+    isValidIdField(data.taskId) &&
+    isEngineAgentId(data.agentId) &&
+    typeof data.toolName === 'string' &&
+    data.toolName.length >= 1 &&
+    data.toolName.length <= 64 &&
+    typeof data.blocked === 'boolean' &&
+    typeof data.blockedReason === 'string' &&
+    data.blockedReason.length <= 300 &&
+    typeof data.argsJson === 'string' &&
+    data.argsJson.length >= 1 &&
+    data.argsJson.length <= 1500 &&
+    typeof data.createdAt === 'number' &&
+    typeof data.updatedAt === 'number'
+  );
+}
+
+function approvalFormIssues(data: Record<string, unknown>, auth: MockAuth, existingStatus?: string): string | null {
+  const requiredKeys = [
+    'ownerUid', 'taskId', 'actionId', 'tool', 'label',
+    'argumentsJson', 'risk', 'status', 'createdAt', 'updatedAt',
+  ];
+  const allowedKeys = [...requiredKeys, 'decidedByUid', 'decisionNote'];
+  // Las reglas usan hasAll(required) + hasOnly(required + opcionales): espejo exacto.
+  const dataKeys = Object.keys(data);
+  const hasRequired = requiredKeys.every((k) => dataKeys.includes(k));
+  const onlyAllowed = dataKeys.every((k) => allowedKeys.includes(k));
+  if (!hasRequired || !onlyAllowed) return 'keys';
+  if (!isValidEngineOwner(data, auth)) return 'owner';
+  if (!isValidIdField(data.taskId)) return 'taskId';
+  if (typeof data.actionId !== 'string' || data.actionId.length < 1 || data.actionId.length > 64) return 'actionId';
+  if (typeof data.tool !== 'string' || data.tool.length < 1 || data.tool.length > 64) return 'tool';
+  if (typeof data.label !== 'string' || data.label.length < 1 || data.label.length > 120) return 'label';
+  if (typeof data.argumentsJson !== 'string' || data.argumentsJson.length < 1 || data.argumentsJson.length > 2000) return 'argumentsJson';
+  if (typeof data.risk !== 'string' || !['low', 'medium', 'high'].includes(data.risk)) return 'risk';
+  if (typeof data.status !== 'string' || !['pending', 'approved', 'rejected'].includes(data.status)) return 'status';
+  if ('decidedByUid' in data && (typeof data.decidedByUid !== 'string' || (data.decidedByUid as string).length < 1 || (data.decidedByUid as string).length > 128)) return 'decidedByUid';
+  if ('decisionNote' in data && (typeof data.decisionNote !== 'string' || (data.decisionNote as string).length > 500)) return 'decisionNote';
+  if (existingStatus !== undefined && existingStatus !== 'pending') return 'already decided (double consume)';
+  return null;
+}
+
+/** Espejo del allow create de /approval_requests: exige status pendiente. */
+function approvalCreateRule(data: Record<string, unknown>, auth: MockAuth): boolean {
+  return approvalFormIssues(data, auth) === null && data.status === 'pending';
+}
+
+/** Espejo del allow update: transicion unica pending -> approved|rejected por el owner. */
+function approvalUpdateRule(
+  existing: Record<string, unknown>,
+  incoming: Record<string, unknown>,
+  auth: MockAuth
+): boolean {
+  if (approvalFormIssues(incoming, auth, existing.status as string) !== null) return false;
+  if (incoming.status === 'pending') return false;
+  if (incoming.decidedByUid !== auth.uid) return false;
+  if (incoming.createdAt !== existing.createdAt) return false;
+  const changed = affectedKeys(incoming, existing);
+  return changed.every((key) => ['status', 'decidedByUid', 'decisionNote', 'updatedAt'].includes(key));
+}
+
+const VALID_AGENT_RUN: Record<string, unknown> = {
+  ownerUid: 'user_alice',
+  taskId: 'task_001',
+  agentId: 'scout',
+  status: 'completed',
+  summary: 'Informe de scouting con telemetria verificada.',
+  elapsedMs: 1840,
+  modelUsed: 'gemini-3.1-flash-lite',
+  confidence: 0.88,
+  createdAt: SERVER_TIME,
+  updatedAt: SERVER_TIME,
+};
+
+const VALID_APPROVAL_REQUEST: Record<string, unknown> = {
+  ownerUid: 'user_alice',
+  taskId: 'task_001',
+  actionId: 'action-abcd123456789',
+  tool: 'publishDiscordAlert',
+  label: 'Publicar anuncio en Discord',
+  argumentsJson: '{"channel":"anuncios","message":"Inscripciones abiertas"}',
+  risk: 'high',
+  status: 'pending',
+  createdAt: SERVER_TIME,
+  updatedAt: SERVER_TIME,
+};
+
+test('agent_runs / ai_usage / agent_tool_logs: audit trails create-only y owner-scoped', () => {
+  const auth = { uid: 'user_alice', email_verified: true };
+  // Creacion valida por el propietario
+  assert.equal(isValidAgentRunRule(VALID_AGENT_RUN, auth), true);
+  assert.equal(
+    isValidAiUsageRule({
+      ownerUid: 'user_alice', taskId: 'task_001', agentId: 'scout',
+      model: 'mock', elapsedMs: 120, inputTokens: null, outputTokens: 220,
+      fellBackToDeterministic: false, createdAt: SERVER_TIME, updatedAt: SERVER_TIME,
+    }, auth),
+    true
+  );
+  assert.equal(
+    isValidToolLogRule({
+      ownerUid: 'user_alice', taskId: 'task_001', agentId: 'community',
+      toolName: 'publishDiscordAlert', blocked: true, blockedReason: 'requiere aprobacion',
+      argsJson: '{"channel":"anuncios"}', createdAt: SERVER_TIME, updatedAt: SERVER_TIME,
+    }, auth),
+    true
+  );
+  // Campo fantasma (shadow field) denegado
+  assert.equal(isValidAgentRunRule({ ...VALID_AGENT_RUN, isAdmin: true }, auth), false);
+  // Escritura cruzada por otro usuario denegada
+  assert.equal(isValidAgentRunRule(VALID_AGENT_RUN, { uid: 'user_attacker', email_verified: true }), false);
+  // Resumen desbordado denegado
+  assert.equal(isValidAgentRunRule({ ...VALID_AGENT_RUN, summary: 'X'.repeat(4001) }, auth), false);
+  // Confianza fuera de rango denegada
+  assert.equal(isValidAgentRunRule({ ...VALID_AGENT_RUN, confidence: 1.5 }, auth), false);
+  // Agente desconocido denegado
+  assert.equal(isValidAgentRunRule({ ...VALID_AGENT_RUN, agentId: 'superadmin' }, auth), false);
+  // Tokens con tipo invalido denegados
+  assert.equal(
+    isValidAiUsageRule({
+      ownerUid: 'user_alice', taskId: 'task_001', agentId: 'scout',
+      model: 'mock', elapsedMs: 120, inputTokens: '120', outputTokens: 220,
+      fellBackToDeterministic: false, createdAt: SERVER_TIME, updatedAt: SERVER_TIME,
+    }, auth),
+    false
+  );
+});
+
+test('approval_requests: transicion unica; doble consumo y cross-owner denegados', () => {
+  const auth = { uid: 'user_alice', email_verified: true };
+  const attacker = { uid: 'user_attacker', email_verified: true };
+  // Creacion valida como pendiente
+  assert.equal(approvalCreateRule(VALID_APPROVAL_REQUEST, auth), true);
+  // Creacion directamente aprobada: DENEGADA por las reglas (solo pending)
+  assert.equal(approvalCreateRule({ ...VALID_APPROVAL_REQUEST, status: 'approved' }, auth), false);
+  // Primera decision valida (owner decide)
+  const existing = VALID_APPROVAL_REQUEST;
+  const approved = {
+    ...VALID_APPROVAL_REQUEST,
+    status: 'approved',
+    decidedByUid: 'user_alice',
+    decisionNote: 'ok',
+    updatedAt: SERVER_TIME + 1,
+  };
+  assert.equal(approvalUpdateRule(existing, approved, auth), true);
+  // Segunda decision sobre el mismo documento: DENEGADA (double consume)
+  const second = { ...approved, status: 'rejected', updatedAt: SERVER_TIME + 2 };
+  assert.equal(approvalUpdateRule({ ...approved }, second, auth), false);
+  // Decision por otro usuario: DENEGADA
+  assert.equal(approvalUpdateRule(existing, { ...approved, decidedByUid: 'user_attacker' }, attacker), false);
+  // argumentsJson desbordado denegado
+  assert.equal(
+    approvalCreateRule({ ...VALID_APPROVAL_REQUEST, argumentsJson: 'X'.repeat(2001) }, auth),
+    false
+  );
+  // Campo fantasma en la decision denegado
+  assert.equal(
+    approvalUpdateRule(existing, { ...approved, isAdmin: true }, auth),
+    false
+  );
+});
+
+test('rules file declara las 4 colecciones del motor multiagente con guardas endurecidas', () => {
+  const rulesPath = fs.existsSync(path.resolve('firestore.rules'))
+    ? path.resolve('firestore.rules')
+    : path.resolve('DRAFT_firestore.rules');
+  const rulesText = fs.readFileSync(rulesPath, 'utf8');
+  assert.match(rulesText, /match \/agent_runs\/\{runId\}/);
+  assert.match(rulesText, /match \/ai_usage\/\{usageId\}/);
+  assert.match(rulesText, /match \/agent_tool_logs\/\{logId\}/);
+  assert.match(rulesText, /match \/approval_requests\/\{requestId\}/);
+  assert.match(rulesText, /isValidAgentRun\(incoming\(\)\)/);
+  assert.match(rulesText, /isValidAiUsage\(incoming\(\)\)/);
+  assert.match(rulesText, /isValidToolLog\(incoming\(\)\)/);
+  assert.match(rulesText, /isValidApprovalRequest\(incoming\(\)\)/);
+  assert.match(rulesText, /incoming\(\)\.status == 'pending'/);
+  assert.match(rulesText, /existing\(\)\.status == 'pending'/);
+  assert.match(rulesText, /incoming\(\)\.decidedByUid == request\.auth\.uid/);
+});

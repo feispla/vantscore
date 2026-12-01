@@ -298,6 +298,129 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    // Pillar 2 extension: multi-agent engine collections (agent_runs, ai_usage,
+    // agent_tool_logs, approval_requests). Synchronized with firebase-blueprint.json.
+    function isValidAgentIdRef(agentId) {
+      return agentId is string
+        && agentId in ['scout', 'tactics', 'sponsor', 'community', 'platform_ops', 'intel'];
+    }
+
+    function isValidAgentRun(data) {
+      return data.keys().hasAll([
+          'ownerUid', 'taskId', 'agentId', 'status', 'summary',
+          'elapsedMs', 'modelUsed', 'confidence', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'taskId', 'agentId', 'status', 'summary',
+          'elapsedMs', 'modelUsed', 'confidence', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && isValidId(data.taskId)
+        && isValidAgentIdRef(data.agentId)
+        && data.status in ['completed', 'failed']
+        && data.summary is string
+        && data.summary.size() >= 1
+        && data.summary.size() <= 4000
+        && data.elapsedMs is number
+        && data.elapsedMs >= 0
+        && data.elapsedMs <= 600000
+        && data.modelUsed is string
+        && data.modelUsed.size() >= 1
+        && data.modelUsed.size() <= 80
+        && data.confidence is number
+        && data.confidence >= 0
+        && data.confidence <= 1
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAiUsage(data) {
+      return data.keys().hasAll([
+          'ownerUid', 'taskId', 'agentId', 'model', 'elapsedMs',
+          'inputTokens', 'outputTokens', 'fellBackToDeterministic', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'taskId', 'agentId', 'model', 'elapsedMs',
+          'inputTokens', 'outputTokens', 'fellBackToDeterministic', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && isValidId(data.taskId)
+        && isValidAgentIdRef(data.agentId)
+        && data.model is string
+        && data.model.size() >= 1
+        && data.model.size() <= 80
+        && data.elapsedMs is number
+        && data.elapsedMs >= 0
+        && data.elapsedMs <= 600000
+        && (data.inputTokens == null || (data.inputTokens is number && data.inputTokens >= 0 && data.inputTokens <= 10000000))
+        && (data.outputTokens == null || (data.outputTokens is number && data.outputTokens >= 0 && data.outputTokens <= 10000000))
+        && data.fellBackToDeterministic is boolean
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidToolLog(data) {
+      return data.keys().hasAll([
+          'ownerUid', 'taskId', 'agentId', 'toolName', 'blocked',
+          'blockedReason', 'argsJson', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'taskId', 'agentId', 'toolName', 'blocked',
+          'blockedReason', 'argsJson', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && isValidId(data.taskId)
+        && isValidAgentIdRef(data.agentId)
+        && data.toolName is string
+        && data.toolName.size() >= 1
+        && data.toolName.size() <= 64
+        && data.blocked is boolean
+        && data.blockedReason is string
+        && data.blockedReason.size() <= 300
+        && data.argsJson is string
+        && data.argsJson.size() >= 1
+        && data.argsJson.size() <= 1500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidApprovalRequest(data) {
+      return data.keys().hasAll([
+          'ownerUid', 'taskId', 'actionId', 'tool', 'label',
+          'argumentsJson', 'risk', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'taskId', 'actionId', 'tool', 'label',
+          'argumentsJson', 'risk', 'status', 'decidedByUid', 'decisionNote',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && isValidId(data.taskId)
+        && data.actionId is string
+        && data.actionId.size() >= 1
+        && data.actionId.size() <= 64
+        && data.tool is string
+        && data.tool.size() >= 1
+        && data.tool.size() <= 64
+        && data.label is string
+        && data.label.size() >= 1
+        && data.label.size() <= 120
+        && data.argumentsJson is string
+        && data.argumentsJson.size() >= 1
+        && data.argumentsJson.size() <= 2000
+        && data.risk is string
+        && data.risk in ['low', 'medium', 'high']
+        && data.status is string
+        && data.status in ['pending', 'approved', 'rejected']
+        && (!data.keys().hasAny(['decidedByUid']) || (data.decidedByUid is string && data.decidedByUid.size() >= 1 && data.decidedByUid.size() <= 128))
+        && (!data.keys().hasAny(['decisionNote']) || (data.decisionNote is string && data.decisionNote.size() <= 500))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
     // Collection 1: /users/{uid} — strictly private per-owner profile
     match /users/{uid} {
       allow get: if isSignedIn() && isValidId(uid) && isOwner(uid);
@@ -464,6 +587,113 @@ service cloud.firestore {
 
       allow delete: if isVerifiedUser()
         && isValidId(eventId)
+        && existing().ownerUid == request.auth.uid;
+    }
+    // Collection 6: /agent_runs/{runId} - immutable per-agent execution history (create-only)
+    match /agent_runs/{runId} {
+      allow get: if isSignedIn()
+        && isValidId(runId)
+        && resource != null
+        && existing().ownerUid == request.auth.uid;
+
+      allow list: if isSignedIn()
+        && existing().ownerUid == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(runId)
+        && isValidAgentRun(incoming())
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if false;
+
+      allow delete: if isVerifiedUser()
+        && isValidId(runId)
+        && existing().ownerUid == request.auth.uid;
+    }
+
+    // Collection 7: /ai_usage/{usageId} - token, model and latency telemetry (create-only)
+    match /ai_usage/{usageId} {
+      allow get: if isSignedIn()
+        && isValidId(usageId)
+        && resource != null
+        && existing().ownerUid == request.auth.uid;
+
+      allow list: if isSignedIn()
+        && existing().ownerUid == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(usageId)
+        && isValidAiUsage(incoming())
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if false;
+
+      allow delete: if isVerifiedUser()
+        && isValidId(usageId)
+        && existing().ownerUid == request.auth.uid;
+    }
+
+    // Collection 8: /agent_tool_logs/{logId} - immutable tool audit trail (create-only)
+    match /agent_tool_logs/{logId} {
+      allow get: if isSignedIn()
+        && isValidId(logId)
+        && resource != null
+        && existing().ownerUid == request.auth.uid;
+
+      allow list: if isSignedIn()
+        && existing().ownerUid == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(logId)
+        && isValidToolLog(incoming())
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if false;
+
+      allow delete: if isVerifiedUser()
+        && isValidId(logId)
+        && existing().ownerUid == request.auth.uid;
+    }
+
+    // Collection 9: /approval_requests/{requestId} - HITL per-action approvals with
+    // single transition pending -> approved|rejected (double consume is denied).
+    match /approval_requests/{requestId} {
+      allow get: if isSignedIn()
+        && isValidId(requestId)
+        && resource != null
+        && existing().ownerUid == request.auth.uid;
+
+      allow list: if isSignedIn()
+        && existing().ownerUid == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(requestId)
+        && isValidApprovalRequest(incoming())
+        && incoming().ownerUid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(requestId)
+        && isValidApprovalRequest(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && existing().status == 'pending'
+        && incoming().status in ['approved', 'rejected']
+        && incoming().decidedByUid == request.auth.uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'decidedByUid', 'decisionNote', 'updatedAt']);
+
+      allow delete: if isVerifiedUser()
+        && isValidId(requestId)
         && existing().ownerUid == request.auth.uid;
     }
   }

@@ -59,3 +59,8 @@ npm test        # Ejecuta la suite de pruebas unitarias y reglas de Firestore
 
 - Si despliegas **VANTS Core** en un dominio propio (Cloud Run, Firebase Hosting, Vercel, etc.), agrega ese dominio `https://` en **Firebase Console → Authentication → Settings → Authorized domains** y en los orígenes autorizados de tu cliente OAuth en Google Cloud Console.
 - Guarda siempre las claves privadas en el gestor de secretos de tu proveedor (GitHub Secrets / Cloud Run / Cloudflare Secrets) y jamás en el código fuente.
+
+
+## Motor multiagente real (src/core)
+
+La implementacion de la arquitectura hibrida de 6 agentes — contratos comunes, VantsModelGateway, AgentRegistry, orquestador hibrido, HITL por accion con transaccion, auditoria y consumo de tokens — esta documentada en [ARCHITECTURE.md](ARCHITECTURE.md). El motor vive en `src/core/`, se integra con el Centro de mando, el chat VANTS AI y la Cola de aprobaciones, y tiene su propia suite de pruebas de aceptacion (23 casos) incluida en `npm test`.

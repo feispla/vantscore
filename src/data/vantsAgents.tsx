@@ -182,10 +182,42 @@ export const VANTS_GUIDE_FAQS: VantsGuideFaq[] = [
   },
 ];
 
+/** Verbos imperativos: si el mensaje empieza así es una orden para los agentes, no una pregunta. */
+const IMPERATIVE_ORDER_VERBS = [
+  'redacta',
+  'evalua',
+  'analiza',
+  'analizar',
+  'genera',
+  'disena',
+  'calcula',
+  'publica',
+  'audita',
+  'crea',
+  'prepara',
+  'escribe',
+  'planifica',
+  'optimiza',
+  'compara',
+  'investiga',
+  'despacha',
+  'lanza',
+  'evaluar',
+  'supervisa',
+];
+
 export function matchGuideFaq(text: string): VantsGuideFaq | undefined {
   const normalized = text
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '');
+
+  // Las órdenes operativas (verbo imperativo) van SIEMPRE al motor de agentes;
+  // la Guía Web solo responde preguntas de ayuda, nunca secuestra una orden.
+  const firstWord = normalized.trim().split(/\s+/)[0] ?? '';
+  if (IMPERATIVE_ORDER_VERBS.includes(firstWord)) {
+    return undefined;
+  }
+
   return VANTS_GUIDE_FAQS.find((faq) => faq.matchKeywords.some((kw) => normalized.includes(kw)));
 }
