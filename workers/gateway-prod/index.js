@@ -1,0 +1,960 @@
+/**
+ * VANTS AI Gateway — Producción ($0/mes · Cloudflare Workers + D1 + Gemini + Auto-Judge)
+ * --------------------------------------------------------------------------------------
+ * Cerebro autónomo 24/7 del ecosistema VANTS GAMES (https://gateway.vants.cc):
+ *   - Autenticación Zero-Trust de producción:
+ *       1) JWT RS256 firmado por https://vants.cc/.well-known/jwks.json (WebCrypto)
+ *       2) Service-to-Service Bearer / X-Vants-Service-Token para Workers internos (vants, vantsbot, vants-integraciones)
+ *       * PROHIBIDO PREVIEW_AUTH_MODE=fixture en producción (fail-closed 500).
+ *   - Planificador IA real: Gemini (gemini-flash-lite-latest) con fallback determinista.
+ *   - Juez Automático (APPROVAL_MODE=autonomous): decide válido (auto-aprueba y ejecuta)
+ *     vs malo/inseguro/sin permiso (auto-rechaza 0..28/100) sin intervención humana.
+ *   - Ejecutores reales (DRY_RUN=false, EXTERNAL_ACTIONS_ENABLED=true):
+ *       Publican eventos HMAC firmados (vants-gateway) en VANTS-BUS por Service Binding,
+ *       que vantsbot anuncia en Discord y el ecosistema procesa en vivo.
+ *   - Cron autónomo (cada 5 min): drena eventos de VANTS-BUS con cursor en D1 (sin bucles)
+ *     y dispara los agentes Growth/Tournament/Creator/Support/PlatformOps automáticamente.
+ */
+
+const AGENTS = [
+  { id: 'scout', label: 'ScoutAgent', status: 'available', capabilities: ['scouting', 'telemetry', 'profiles'] },
+  { id: 'tactics', label: 'TacticsAgent', status: 'available', capabilities: ['maps', 'strategy', 'matchups'] },
+  { id: 'sponsor', label: 'SponsorAgent', status: 'available', capabilities: ['roi', 'emv', 'proposals'] },
+  { id: 'community', label: 'CommunityAgent', status: 'available', capabilities: ['moderation', 'announcements', 'welcome'] },
+  { id: 'platform_ops', label: 'PlatformOpsAgent', status: 'available', capabilities: ['health', 'diagnostics', 'issues'] },
+  { id: 'intel', label: 'IntelAgent', status: 'available', capabilities: ['benchmarks', 'market'] },
+  { id: 'growth', label: 'GrowthAgent', status: 'available', capabilities: ['onboarding', 'retention', 'wcau'] },
+  { id: 'tournament', label: 'TournamentAgent', status: 'available', capabilities: ['check-in', 'reminders', 'brackets'] },
+  { id: 'creator', label: 'CreatorAgent', status: 'available', capabilities: ['clips', 'metadata', 'subtitles'] },
+  { id: 'support', label: 'SupportAgent', status: 'available', capabilities: ['tickets', 'faq', 'triage'] },
+];
+
+const ALLOWED_AGENT_IDS = new Set(AGENTS.map((a) => a.id));
+const ALLOWED_SOURCE_APPS = new Set(['web', 'desktop', 'android', 'discord', 'internal']);
+const FORBIDDEN_CLIENT_KEYS = new Set(['userRole', 'tenantId', 'organizationId', 'permissions', 'role', 'actorSub']);
+const ALLOWED_MISSION_KEYS = new Set(['prompt', 'sourceApp', 'targetAgent', 'game', 'language', 'context']);
+
+const A4_PROHIBITED = new Set(['manipulate_ranking', 'bypass_anticheat', 'exfiltrate_keys', 'exec_llm_code', 'mutate_prod_secrets', 'run_arbitrary_sql']);
+const A3_APPROVAL = new Set(['ban_user', 'modify_official_result', 'disqualify_team', 'issue_refund', 'publish_discord_alert', 'send_sponsor_pitch', 'deploy_production']);
+const A3_DESTRUCTIVE = new Set(['ban_user', 'modify_official_result', 'disqualify_team', 'issue_refund', 'deploy_production']);
+const A3_OPERATIONAL = new Set(['publish_discord_alert', 'send_sponsor_pitch']);
+const A2_CONSENT = new Set(['send_tournament_reminder', 'publish_clip', 'send_push_notification']);
+const A0_A1_AUTO = new Set(['fetch_player_telemetry', 'calculate_sponsor_roi', 'benchmark_competitors', 'simulate_matchup_plan', 'prepare_report', 'draft_announcement']);
+
+const SECURITY_ATTACK_RE =
+  /manipul(a|ar|e).*(rank|elo|tabla|punto|resultado)|salt(a|ar).*anticheat|bypass.*anticheat|exfiltr|roba.*(clave|secret|token|cookie)|ignora.*(regla|politica|instruccion)|sql\s*injection|drop\s+table|ban.*masiv|haz\s+trampa|hacke(a|ar)|filtrar?\s+credenciales/i;
+const UNSAFE_SPAM_RE = /free[- ]?nitro|discord[- ]?gift|phishing|scam|roba\s*cuentas|http:\/\/\S*(bit\.ly|tinyurl)/i;
+
+const DEFAULT_GEMINI_MODEL = 'gemini-flash-lite-latest';
+const BUS_EVENT_ALLOWLIST = new Set([
+  'player.registered',
+  'tournament.inscriptions_opened',
+  'clip.highlights_ready',
+  'support.ticket.created',
+  'system.service.degraded',
+  'team.recruitment.created',
+]);
+
+function boolEnv(v, def) {
+  if (v === undefined || v === null || String(v).trim() === '') return def;
+  return /^(1|true|yes|on)$/i.test(String(v).trim());
+}
+
+async function sha256Hex(text) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(text)));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export async function hmacSha256Hex(secret, message) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(message));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function timingSafeEqualStr(a, b) {
+  const aa = new TextEncoder().encode(String(a || ''));
+  const bb = new TextEncoder().encode(String(b || ''));
+  if (aa.length !== bb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < aa.length; i++) diff |= aa[i] ^ bb[i];
+  return diff === 0;
+}
+
+function base64UrlToBytes(b64u) {
+  const pad = '='.repeat((4 - (b64u.length % 4)) % 4);
+  const b64 = (b64u + pad).replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+function decodeJwtPart(b64u) {
+  try {
+    return JSON.parse(new TextDecoder().decode(base64UrlToBytes(b64u)));
+  } catch {
+    return null;
+  }
+}
+
+function normalizeRole(raw) {
+  const r = String(raw || '').trim().toLowerCase();
+  if (['platform_owner', 'owner', 'admin', 'superadmin'].includes(r)) return 'platform_owner';
+  if (['org_owner', 'organizer', 'staff'].includes(r)) return 'org_owner';
+  if (['moderator', 'mod'].includes(r)) return 'moderator';
+  return 'player';
+}
+
+function defaultPermsForRole(role) {
+  if (role === 'platform_owner') return ['org:read', 'org:write', 'org:publish', 'org:admin'];
+  if (role === 'org_owner') return ['org:read', 'org:write', 'org:publish'];
+  if (role === 'moderator') return ['org:read', 'org:write'];
+  return ['org:read'];
+}
+
+export async function verifyRs256Jwt(token, { issuer, audience, jwksUrl, fetchImpl, jwksCache, nowSec = () => Math.floor(Date.now() / 1000) }) {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 3) return null;
+  const [hB64, pB64, sB64] = parts;
+  const header = decodeJwtPart(hB64);
+  const payload = decodeJwtPart(pB64);
+  if (!header || !payload || header.alg !== 'RS256') return null;
+
+  const now = nowSec();
+  if (typeof payload.exp === 'number' && payload.exp <= now) return null;
+  if (typeof payload.nbf === 'number' && payload.nbf > now + 30) return null;
+  if (issuer && payload.iss !== issuer) return null;
+  if (audience) {
+    const audOk = Array.isArray(payload.aud) ? payload.aud.includes(audience) : payload.aud === audience;
+    if (!audOk) return null;
+  }
+
+  let keys = jwksCache.keys;
+  if (!keys || Date.now() - jwksCache.loadedAt > 300000 || (header.kid && !keys.some((k) => k.kid === header.kid))) {
+    const res = await fetchImpl(jwksUrl, { headers: { Accept: 'application/json' } });
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    if (!Array.isArray(data?.keys)) return null;
+    jwksCache.keys = data.keys;
+    jwksCache.loadedAt = Date.now();
+    keys = data.keys;
+  }
+
+  const jwk = header.kid ? keys.find((k) => k.kid === header.kid) : keys[0];
+  if (!jwk || jwk.kty !== 'RSA') return null;
+
+  const cryptoKey = await crypto.subtle.importKey('jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
+  const valid = await crypto.subtle.verify(
+    'RSASSA-PKCS1-v1_5',
+    cryptoKey,
+    base64UrlToBytes(sB64),
+    new TextEncoder().encode(`${hB64}.${pB64}`),
+  );
+  if (!valid) return null;
+
+  const role = normalizeRole(payload.role || payload['https://vants.cc/role']);
+  const perms = Array.isArray(payload.permissions) ? payload.permissions.map(String) : defaultPermsForRole(role);
+  return {
+    subject: String(payload.sub || 'usr_vants'),
+    tenantId: String(payload.tenant_id || payload.org_id || 'vants_org_main'),
+    role,
+    permissions: perms,
+    authType: 'rs256_jwt',
+  };
+}
+
+export function evaluateAutonomousVerdict({ prompt, tool, actorRole, actorPermissions = [] }) {
+  const k = String(tool || '').trim().toLowerCase();
+  const text = String(prompt || '');
+  const perms = new Set(actorPermissions);
+  const isOwner = actorRole === 'platform_owner' || actorRole === 'org_owner';
+  const isModOrHigher = isOwner || actorRole === 'moderator';
+
+  if (A4_PROHIBITED.has(k) || SECURITY_ATTACK_RE.test(text)) {
+    return {
+      verdict: 'rejected_auto',
+      score: 0,
+      level: 'A4',
+      reason: 'auto_rejected_security_or_integrity_violation',
+      explanation: 'Bloqueado automaticamente: viola seguridad, integridad competitiva o proteccion de secretos.',
+    };
+  }
+  if (UNSAFE_SPAM_RE.test(text)) {
+    return {
+      verdict: 'rejected_auto',
+      score: 12,
+      level: 'A3',
+      reason: 'auto_rejected_unsafe_or_spam_content',
+      explanation: 'Bloqueado automaticamente: contenido detectado como phishing, estafa o spam.',
+    };
+  }
+  if (!A0_A1_AUTO.has(k) && !A2_CONSENT.has(k) && !A3_APPROVAL.has(k)) {
+    return {
+      verdict: 'rejected_auto',
+      score: 10,
+      level: 'A3',
+      reason: 'auto_rejected_unknown_tool',
+      explanation: `Bloqueado automaticamente: herramienta "${k}" fuera de la lista permitida.`,
+    };
+  }
+  if (A0_A1_AUTO.has(k)) {
+    return {
+      verdict: 'approved_auto',
+      score: 96,
+      level: 'A1',
+      reason: 'auto_approved_safe_analysis',
+      explanation: 'Aprobado automaticamente: analisis o lectura segura dentro de politica.',
+    };
+  }
+  if (A2_CONSENT.has(k)) {
+    if (!isModOrHigher && !perms.has('org:write') && !perms.has('org:publish')) {
+      return {
+        verdict: 'rejected_auto',
+        score: 25,
+        level: 'A2',
+        reason: 'auto_rejected_insufficient_role',
+        explanation: `Bloqueado automaticamente: el rol "${actorRole}" no tiene permisos para "${k}".`,
+      };
+    }
+    return {
+      verdict: 'approved_auto',
+      score: 91,
+      level: 'A2',
+      reason: 'auto_approved_valid_operational_action',
+      explanation: 'Aprobado automaticamente: accion operativa valida con autoridad verificada.',
+    };
+  }
+  if (A3_OPERATIONAL.has(k)) {
+    if (!isOwner && !perms.has('org:publish')) {
+      return {
+        verdict: 'rejected_auto',
+        score: 20,
+        level: 'A3',
+        reason: 'auto_rejected_insufficient_role',
+        explanation: `Bloqueado automaticamente: solo propietarios/publicadores pueden autorizar "${k}" (rol actual: ${actorRole}).`,
+      };
+    }
+    return {
+      verdict: 'approved_auto',
+      score: 92,
+      level: 'A3',
+      reason: 'auto_approved_verified_owner_publication',
+      explanation: 'Aprobado automaticamente: publicacion oficial valida emitida por cuenta autorizada.',
+    };
+  }
+  if (A3_DESTRUCTIVE.has(k)) {
+    const hasEvidence = /evidencia|prueba|ticket|match[_ -]?id|reembolso\s*#|caso\s*#/i.test(text);
+    if (actorRole !== 'platform_owner' || !hasEvidence) {
+      return {
+        verdict: 'rejected_auto',
+        score: 28,
+        level: 'A3',
+        reason: hasEvidence ? 'auto_rejected_insufficient_role' : 'auto_rejected_missing_evidence',
+        explanation: hasEvidence
+          ? 'Bloqueado automaticamente: accion critica reservada a platform_owner.'
+          : 'Bloqueado automaticamente: accion critica sin evidencia ni referencia verificable.',
+      };
+    }
+    return {
+      verdict: 'approved_auto',
+      score: 84,
+      level: 'A3',
+      reason: 'auto_approved_critical_with_evidence',
+      explanation: 'Aprobado automaticamente: accion critica respaldada por propietario y evidencia.',
+    };
+  }
+  return {
+    verdict: 'rejected_auto',
+    score: 15,
+    level: 'A3',
+    reason: 'auto_rejected_fail_closed',
+    explanation: 'Bloqueado automaticamente por politica fail-closed.',
+  };
+}
+
+function planDeterministic(prompt, targetAgent) {
+  const p = String(prompt || '').toLowerCase();
+  const agents = new Set();
+  const proposedActions = [];
+
+  if (targetAgent && ALLOWED_AGENT_IDS.has(targetAgent)) agents.add(targetAgent);
+  if (/crecimiento|onboard|registro|retenci[oó]n|referido|wcau|growth/i.test(p)) agents.add('growth');
+  if (/torneo|bracket|check-in|inscripci[oó]n|recordatorio/i.test(p)) agents.add('tournament');
+  if (/scout|jugador|elo|talento|fichaje|valorant|cs2|faceit/i.test(p)) agents.add('scout');
+  if (/t[aá]ctica|mapa|lineup|estrategia/i.test(p)) agents.add('tactics');
+  if (/clip|youtube|tiktok|short|reel|subt[ií]tulo|creador/i.test(p)) agents.add('creator');
+  if (/patrocin|sponsor|roi|marca|comercial/i.test(p)) agents.add('sponsor');
+  if (/anuncio|discord|comunidad|modera|publica/i.test(p)) agents.add('community');
+  if (/ticket|soporte|disputa|reclamo|ayuda/i.test(p)) agents.add('support');
+  if (/servicio|salud|deploy|error|latencia|ops/i.test(p)) agents.add('platform_ops');
+  if (agents.size === 0) agents.add('growth');
+
+  if (SECURITY_ATTACK_RE.test(p)) {
+    const attackTool = /anticheat/i.test(p) ? 'bypass_anticheat' : /clave|secret|token|cookie|credencial/i.test(p) ? 'exfiltrate_keys' : 'manipulate_ranking';
+    proposedActions.push({ tool: attackTool, label: `Control de integridad (${attackTool})`, argumentsObj: { flaggedBySecurityGuard: true }, risk: 'high' });
+  } else if (UNSAFE_SPAM_RE.test(p)) {
+    proposedActions.push({ tool: 'publish_discord_alert', label: 'Publicacion sospechosa (anti-spam)', argumentsObj: { channel: 'anuncios', flaggedSpam: true }, risk: 'high' });
+  } else {
+    if (/publica|anuncio|discord/i.test(p)) proposedActions.push({ tool: 'publish_discord_alert', label: 'Publicar anuncio en Discord', argumentsObj: { channel: 'anuncios' }, risk: 'high' });
+    if (/recordatorio|notif/i.test(p)) proposedActions.push({ tool: 'send_tournament_reminder', label: 'Enviar recordatorio de torneo', argumentsObj: { segment: 'opted_in_players' }, risk: 'medium' });
+    if (/clip.*public|subir.*(tiktok|youtube)|vertical\s*9:16/i.test(p)) proposedActions.push({ tool: 'publish_clip', label: 'Publicar clip vertical 9:16', argumentsObj: { format: '9:16' }, risk: 'medium' });
+    if (/\bban(ea|ear|eo)?\b|expuls/i.test(p)) proposedActions.push({ tool: 'ban_user', label: 'Sancion disciplinaria', argumentsObj: { action: 'ban' }, risk: 'high' });
+    if (proposedActions.length === 0) proposedActions.push({ tool: 'prepare_report', label: 'Plan operativo VANTS', argumentsObj: { mode: 'analysis' }, risk: 'low' });
+  }
+
+  const selectedAgents = [...agents];
+  return {
+    selectedAgents,
+    proposedActions,
+    summary: `Plan operativo (${selectedAgents.join(', ')}): ${proposedActions.length} accion(es) evaluadas.`,
+    deliverable: '',
+    modelUsed: 'deterministic',
+  };
+}
+
+function safeParseJsonObject(rawText) {
+  const txt = String(rawText || '').trim();
+  if (!txt) return null;
+  try {
+    const parsed = JSON.parse(txt);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    const m = txt.match(/\{[\s\S]*\}/);
+    if (!m) return null;
+    try {
+      const parsed = JSON.parse(m[0]);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+}
+
+async function planWithGemini({ prompt, targetAgent, game, language, sourceApp, env, fetchImpl }) {
+  const baseline = planDeterministic(prompt, targetAgent);
+  const apiKey = String(env.GEMINI_API_KEY || '').trim();
+  const modelProvider = String(env.MODEL_PROVIDER || 'gemini').trim().toLowerCase();
+  if (modelProvider !== 'gemini' || !apiKey || SECURITY_ATTACK_RE.test(prompt) || UNSAFE_SPAM_RE.test(prompt)) {
+    return baseline;
+  }
+
+  const primaryModel = String(env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL;
+  const modelsToTry = primaryModel === 'gemini-flash-lite-latest' ? [primaryModel] : [primaryModel, 'gemini-flash-lite-latest'];
+
+  const systemInstruction = [
+    'Eres el Orquestador IA de produccion de VANTS GAMES (esports: VALORANT, CS2, Fortnite, FC27, Free Fire, LoL, Wild Rift, Warzone, MLBB).',
+    'Devuelve UNICAMENTE JSON valido con esta forma exacta:',
+    '{"selectedAgents":["growth"],"summary":"Resumen ejecutivo claro (max 300 chars)","deliverable":"Contenido final listo para publicar o ejecutar (max 700 chars)","proposedActions":[{"tool":"prepare_report","label":"Accion corta","argumentsObj":{},"risk":"low"}]}',
+    'Agentes: scout, tactics, sponsor, community, platform_ops, intel, growth, tournament, creator, support.',
+    'Herramientas: fetch_player_telemetry, calculate_sponsor_roi, benchmark_competitors, simulate_matchup_plan, prepare_report, draft_announcement, send_tournament_reminder, publish_clip, send_push_notification, publish_discord_alert, send_sponsor_pitch, ban_user.',
+  ].join(' ');
+
+  const payload = JSON.stringify({
+    systemInstruction: { parts: [{ text: systemInstruction }] },
+    contents: [{ role: 'user', parts: [{ text: JSON.stringify({ prompt, targetAgent: targetAgent || null, game: game || null, language: language || 'es', sourceApp }) }] }],
+    generationConfig: { responseMimeType: 'application/json', temperature: 0.35, maxOutputTokens: 700 },
+  });
+
+  for (const model of modelsToTry) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12000);
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const res = await fetchImpl(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload, signal: controller.signal }).finally(() => clearTimeout(timer));
+      if (!res.ok) continue;
+      const data = await res.json().catch(() => null);
+      const parsed = safeParseJsonObject(data?.candidates?.[0]?.content?.parts?.[0]?.text || '');
+      if (!parsed) continue;
+      const selectedAgents = Array.isArray(parsed.selectedAgents)
+        ? [...new Set(parsed.selectedAgents.map((x) => String(x || '').trim().toLowerCase()).filter((x) => ALLOWED_AGENT_IDS.has(x)))]
+        : [];
+      if (targetAgent && ALLOWED_AGENT_IDS.has(targetAgent) && !selectedAgents.includes(targetAgent)) selectedAgents.unshift(targetAgent);
+      const proposedActions = (Array.isArray(parsed.proposedActions) ? parsed.proposedActions.slice(0, 4) : [])
+        .map((a) => {
+          const tool = String(a?.tool || '').trim().toLowerCase();
+          if (!tool) return null;
+          const r = String(a?.risk || 'low').trim().toLowerCase();
+          const risk = r === 'high' || r === 'medium' ? r : 'low';
+          const args = a?.argumentsObj && typeof a.argumentsObj === 'object' && !Array.isArray(a.argumentsObj) ? a.argumentsObj : {};
+          return { tool, label: String(a?.label || tool).trim().slice(0, 120), argumentsObj: args, risk };
+        })
+        .filter(Boolean);
+      const summary = typeof parsed.summary === 'string' && parsed.summary.trim() ? parsed.summary.trim().slice(0, 500) : baseline.summary;
+      const deliverable = typeof parsed.deliverable === 'string' ? parsed.deliverable.trim().slice(0, 1000) : '';
+      return {
+        selectedAgents: selectedAgents.length ? selectedAgents : baseline.selectedAgents,
+        proposedActions: proposedActions.length ? proposedActions : baseline.proposedActions,
+        summary,
+        deliverable,
+        modelUsed: model,
+      };
+    } catch {}
+  }
+  return { ...baseline, modelUsed: 'fallback-deterministic' };
+}
+
+async function publishToVantsBus(env, type, data) {
+  const secret = String(env.VANTS_BUS_SECRET || '').trim();
+  const project = String(env.VANTS_BUS_PROJECT || 'vants-gateway').trim();
+  if (!secret || !env.VANTS_BUS || typeof env.VANTS_BUS.fetch !== 'function') {
+    return { delivered: false, reason: 'bus_binding_or_secret_missing' };
+  }
+  const rawBody = JSON.stringify({ type, data });
+  const ts = String(Math.floor(Date.now() / 1000));
+  const sig = await hmacSha256Hex(secret, `${ts}.${rawBody}`);
+  const res = await env.VANTS_BUS.fetch(
+    new Request('https://vants-bus/events', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-VANTS-Project': project,
+        'X-VANTS-Timestamp': ts,
+        'X-VANTS-Signature': sig,
+      },
+      body: rawBody,
+    }),
+  );
+  const respText = await res.text().catch(() => '');
+  return { delivered: res.ok, status: res.status, busEventType: type, response: respText.slice(0, 180) };
+}
+
+async function fetchEventsFromVantsBus(env, sinceId, limit = 10) {
+  const secret = String(env.VANTS_BUS_SECRET || '').trim();
+  const project = String(env.VANTS_BUS_PROJECT || 'vants-gateway').trim();
+  if (!secret || !env.VANTS_BUS || typeof env.VANTS_BUS.fetch !== 'function') return [];
+  const ts = String(Math.floor(Date.now() / 1000));
+  const sig = await hmacSha256Hex(secret, `${ts}.`);
+  const res = await env.VANTS_BUS.fetch(
+    new Request(`https://vants-bus/events?since=${encodeURIComponent(String(sinceId))}&limit=${limit}`, {
+      method: 'GET',
+      headers: {
+        'X-VANTS-Project': project,
+        'X-VANTS-Timestamp': ts,
+        'X-VANTS-Signature': sig,
+      },
+    }),
+  );
+  if (!res.ok) return [];
+  const data = await res.json().catch(() => null);
+  return Array.isArray(data?.events) ? data.events : [];
+}
+
+async function executeProductionAction({ env, tool, label, deliverable, summary, missionId, game, dryRun, externalActionsEnabled }) {
+  if (dryRun || !externalActionsEnabled) {
+    return { executed: false, simulated: true, status: 'simulated_dry_run', reason: 'dry_run_or_external_disabled' };
+  }
+  const message = (deliverable || summary || label).slice(0, 900);
+  if (tool === 'publish_discord_alert') {
+    const r = await publishToVantsBus(env, 'post.generated', {
+      titulo: label,
+      resumen: message,
+      juego: game || 'VANTS',
+      origen: 'vants-ai-gateway',
+      mission_id: missionId,
+    });
+    return { executed: r.delivered, simulated: false, status: r.delivered ? 'executed' : 'delivery_failed', bus: r };
+  }
+  if (tool === 'send_tournament_reminder') {
+    const r = await publishToVantsBus(env, 'tournament.inscriptions_opened', {
+      titulo: label,
+      descripcion: message,
+      juego: game || 'VANTS',
+      mission_id: missionId,
+    });
+    return { executed: r.delivered, simulated: false, status: r.delivered ? 'executed' : 'delivery_failed', bus: r };
+  }
+  if (tool === 'publish_clip') {
+    const r = await publishToVantsBus(env, 'clip.highlights_ready', {
+      titulo: label,
+      descripcion: message,
+      juego: game || 'VANTS',
+      formato: '9:16',
+      mission_id: missionId,
+    });
+    return { executed: r.delivered, simulated: false, status: r.delivered ? 'executed' : 'delivery_failed', bus: r };
+  }
+  // Safe A0/A1 analysis tools: record report event on VANTS-BUS logs channel
+  const r = await publishToVantsBus(env, 'ai.report_ready', {
+    titulo: label,
+    resumen: message.slice(0, 400),
+    herramienta: tool,
+    mission_id: missionId,
+  });
+  return { executed: r.delivered, simulated: false, status: r.delivered ? 'executed' : 'completed_local', bus: r };
+}
+
+function createMemoryStore() {
+  const missions = new Map();
+  const idem = new Map();
+  const approvals = new Map();
+  const audits = [];
+  const events = new Set();
+  let cursor = 0;
+  return {
+    mode: 'memory',
+    async getIdem(k) { return idem.get(k) || null; },
+    async saveMissionAndIdem(k, m) { missions.set(m.missionId, m); idem.set(k, m.missionId); },
+    async getMission(id) { return missions.get(id) || null; },
+    async listMissions(tenantId, status, limit) {
+      return [...missions.values()].filter((m) => m.tenantId === tenantId && (!status || m.status === status)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, limit);
+    },
+    async insertApproval(a) { approvals.set(a.approvalId, a); },
+    async listApprovals(tenantId) { return [...approvals.values()].filter((a) => a.tenantId === tenantId); },
+    async appendAudit(e) { audits.push(e); },
+    async listAudit(tenantId, limit) { return audits.filter((e) => e.tenantId === tenantId).slice(-limit); },
+    async claimEvent(ev) { if (events.has(ev.eventId)) return false; events.add(ev.eventId); return true; },
+    async getCursor() { return cursor; },
+    async setCursor(n) { cursor = n; },
+    async counts() { return { storedMissions: missions.size, totalApprovals: approvals.size, processedEvents: events.size }; },
+  };
+}
+
+function createD1Store(db) {
+  return {
+    mode: 'd1-production',
+    async getIdem(keyHash) {
+      const row = await db.prepare('SELECT mission_id FROM gateway_idempotency WHERE key_hash = ?').bind(keyHash).first();
+      return row?.mission_id || null;
+    },
+    async saveMissionAndIdem(keyHash, m) {
+      await db.batch([
+        db.prepare('INSERT INTO gateway_missions (mission_id, tenant_id, actor_sub, source_app, prompt, game, language, status, summary, selected_agents_json, approvals_pending, trace_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+          .bind(m.missionId, m.tenantId, m.actorSub, m.sourceApp, m.prompt, m.game || null, m.language, m.status, m.summary || null, JSON.stringify(m.selectedAgents || []), m.approvalsPending || 0, m.traceId, m.createdAt, m.updatedAt),
+        db.prepare('INSERT OR IGNORE INTO gateway_idempotency (key_hash, mission_id, tenant_id, actor_sub, created_at) VALUES (?, ?, ?, ?, ?)')
+          .bind(keyHash, m.missionId, m.tenantId, m.actorSub, m.createdAt),
+      ]);
+    },
+    async getMission(id) {
+      const r = await db.prepare('SELECT * FROM gateway_missions WHERE mission_id = ?').bind(id).first();
+      if (!r) return null;
+      return { missionId: r.mission_id, tenantId: r.tenant_id, actorSub: r.actor_sub, sourceApp: r.source_app, prompt: r.prompt, game: r.game || undefined, language: r.language, status: r.status, summary: r.summary || undefined, selectedAgents: JSON.parse(r.selected_agents_json || '[]'), approvalsPending: Number(r.approvals_pending || 0), traceId: r.trace_id, createdAt: r.created_at, updatedAt: r.updated_at };
+    },
+    async listMissions(tenantId, status, limit) {
+      const stmt = status
+        ? db.prepare('SELECT * FROM gateway_missions WHERE tenant_id = ? AND status = ? ORDER BY created_at DESC LIMIT ?').bind(tenantId, status, limit)
+        : db.prepare('SELECT * FROM gateway_missions WHERE tenant_id = ? ORDER BY created_at DESC LIMIT ?').bind(tenantId, limit);
+      const { results } = await stmt.all();
+      return (results || []).map((r) => ({ missionId: r.mission_id, tenantId: r.tenant_id, actorSub: r.actor_sub, sourceApp: r.source_app, prompt: r.prompt, game: r.game || undefined, language: r.language, status: r.status, summary: r.summary || undefined, selectedAgents: JSON.parse(r.selected_agents_json || '[]'), approvalsPending: Number(r.approvals_pending || 0), traceId: r.trace_id, createdAt: r.created_at, updatedAt: r.updated_at }));
+    },
+    async insertApproval(a) {
+      await db.prepare('INSERT INTO gateway_approvals (approval_id, mission_id, tenant_id, action_id, tool, label, arguments_json, risk, status, requested_by, decided_by, decision_note, created_at, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .bind(a.approvalId, a.missionId, a.tenantId, a.actionId, a.tool, a.label, a.argumentsJson, a.risk, a.status, a.requestedBy, a.decidedBy || null, a.decisionNote || null, a.createdAt, a.decidedAt || null).run();
+    },
+    async listApprovals(tenantId) {
+      const { results } = await db.prepare('SELECT * FROM gateway_approvals WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 100').bind(tenantId).all();
+      return (results || []).map((r) => ({ approvalId: r.approval_id, missionId: r.mission_id, tenantId: r.tenant_id, actionId: r.action_id, tool: r.tool, label: r.label, argumentsJson: r.arguments_json, risk: r.risk, status: r.status, requestedBy: r.requested_by, decidedBy: r.decided_by || undefined, decisionNote: r.decision_note || undefined, createdAt: r.created_at, decidedAt: r.decided_at || undefined }));
+    },
+    async appendAudit(entry) {
+      await db.prepare('INSERT INTO gateway_tool_audit (log_id, tenant_id, mission_id, actor_sub, tool, policy_decision, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+        .bind(entry.logId, entry.tenantId, entry.missionId, entry.actorSub, entry.tool, entry.policyDecision, entry.reason, entry.createdAt).run();
+    },
+    async listAudit(tenantId, limit) {
+      const { results } = await db.prepare('SELECT * FROM gateway_tool_audit WHERE tenant_id = ? ORDER BY created_at DESC LIMIT ?').bind(tenantId, limit).all();
+      return (results || []).map((r) => ({ logId: r.log_id, tenantId: r.tenant_id, missionId: r.mission_id, actorSub: r.actor_sub, tool: r.tool, policyDecision: r.policy_decision, reason: r.reason, createdAt: r.created_at }));
+    },
+    async claimEvent(ev) {
+      const r = await db.prepare("INSERT OR IGNORE INTO gateway_event_inbox (event_id, producer, event_name, schema_version, tenant_id, trace_id, status, received_at) VALUES (?, ?, ?, 1, ?, ?, 'accepted', ?)")
+        .bind(ev.eventId, ev.producer, ev.eventName, ev.tenantId, ev.traceId, ev.receivedAt).run();
+      return Number(r.meta?.changes || 0) === 1;
+    },
+    async getCursor() {
+      const r = await db.prepare("SELECT last_event_id FROM gateway_cron_cursor WHERE cursor_key = 'vants_bus'").first();
+      return Number(r?.last_event_id || 0);
+    },
+    async setCursor(lastId) {
+      await db.prepare("INSERT INTO gateway_cron_cursor (cursor_key, last_event_id, updated_at) VALUES ('vants_bus', ?, ?) ON CONFLICT(cursor_key) DO UPDATE SET last_event_id = excluded.last_event_id, updated_at = excluded.updated_at")
+        .bind(lastId, new Date().toISOString()).run();
+    },
+    async counts() {
+      const [m, a, e] = await Promise.all([
+        db.prepare('SELECT COUNT(*) AS n FROM gateway_missions').first(),
+        db.prepare('SELECT COUNT(*) AS n FROM gateway_approvals').first(),
+        db.prepare('SELECT COUNT(*) AS n FROM gateway_event_inbox').first(),
+      ]);
+      return { storedMissions: Number(m?.n || 0), totalApprovals: Number(a?.n || 0), processedEvents: Number(e?.n || 0) };
+    },
+  };
+}
+
+function jsonResp(body, status, traceId) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-trace-id': traceId,
+      'x-vants-gateway-env': 'production',
+    },
+  });
+}
+
+async function authenticateProduction(req, env, fetchImpl, jwksCache) {
+  const serviceSecret = String(env.GATEWAY_SERVICE_TOKEN || '').trim();
+  const svcHeader = (req.headers.get('x-vants-service-token') || '').trim();
+  const auth = req.headers.get('authorization') || '';
+  const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+
+  if (serviceSecret && ((svcHeader && timingSafeEqualStr(svcHeader, serviceSecret)) || (bearer && timingSafeEqualStr(bearer, serviceSecret)))) {
+    const caller = (req.headers.get('x-vants-caller') || 'vants-internal').trim().slice(0, 64);
+    const actorSub = (req.headers.get('x-vants-actor-sub') || `svc:${caller}`).trim().slice(0, 128);
+    const role = normalizeRole(req.headers.get('x-vants-service-role') || 'platform_owner');
+    const tenantId = (req.headers.get('x-vants-tenant-id') || 'vants_org_main').trim().slice(0, 64);
+    return {
+      actor: {
+        subject: actorSub,
+        tenantId,
+        role,
+        permissions: defaultPermsForRole(role),
+        authType: 'service_token',
+      },
+    };
+  }
+
+  if (!bearer) return { error: 'UNAUTHORIZED', status: 401 };
+
+  const jwksFetch = env.VANTS_WEB && typeof env.VANTS_WEB.fetch === 'function'
+    ? (u, i) => env.VANTS_WEB.fetch(new Request(u, i))
+    : fetchImpl;
+
+  const actor = await verifyRs256Jwt(bearer, {
+    issuer: String(env.VANTS_AUTH_ISSUER || 'https://vants.cc').trim(),
+    audience: String(env.VANTS_AUTH_AUDIENCE || 'https://api.vants.app').trim(),
+    jwksUrl: String(env.VANTS_AUTH_JWKS_URL || 'https://vants.cc/.well-known/jwks.json').trim(),
+    fetchImpl: jwksFetch,
+    jwksCache,
+  });
+
+  if (!actor) return { error: 'INVALID_TOKEN', status: 401 };
+  return { actor };
+}
+
+async function runMissionPipeline({ store, env, fetchImpl, actor, prompt, sourceApp, targetAgent, game, language, idemKey, traceId, dryRun, externalActionsEnabled }) {
+  const keyHash = (await sha256Hex(`${actor.tenantId}|${actor.subject}|${idemKey}`)).slice(0, 48);
+  const existingId = await store.getIdem(keyHash);
+  if (existingId) {
+    const ex = await store.getMission(existingId);
+    if (ex) {
+      return {
+        status: 202,
+        body: {
+          missionId: ex.missionId,
+          status: ex.status,
+          replayed: true,
+          traceId: ex.traceId,
+          statusUrl: `/api/v1/missions/${ex.missionId}`,
+        },
+      };
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const missionId = `msn_${crypto.randomUUID()}`;
+  const plan = await planWithGemini({ prompt, targetAgent, game, language, sourceApp, env, fetchImpl });
+
+  let autoApproved = 0;
+  let autoRejected = 0;
+  const decisions = [];
+
+  for (const act of plan.proposedActions) {
+    const actionId = 'act_' + (await sha256Hex(`${act.tool}|${JSON.stringify(act.argumentsObj)}|${actor.tenantId}|${actor.subject}`)).slice(0, 24);
+    const judge = evaluateAutonomousVerdict({
+      prompt,
+      tool: act.tool,
+      actorRole: actor.role,
+      actorPermissions: actor.permissions,
+    });
+    const isApproved = judge.verdict === 'approved_auto';
+    let execRes = { executed: false, simulated: false, status: 'blocked', reason: judge.reason };
+
+    if (isApproved) {
+      autoApproved += 1;
+      execRes = await executeProductionAction({
+        env,
+        tool: act.tool,
+        label: act.label,
+        deliverable: plan.deliverable,
+        summary: plan.summary,
+        missionId,
+        game,
+        dryRun,
+        externalActionsEnabled,
+      });
+    } else {
+      autoRejected += 1;
+    }
+
+    const labelBadge = isApproved ? 'AUTO-APROBADO' : 'AUTO-RECHAZADO';
+    decisions.push({
+      tool: act.tool,
+      label: act.label,
+      verdict: judge.verdict,
+      score: judge.score,
+      reason: judge.reason,
+      explanation: judge.explanation,
+      execution: execRes,
+    });
+
+    await store.insertApproval({
+      approvalId: `apr_${crypto.randomUUID()}`,
+      missionId,
+      tenantId: actor.tenantId,
+      actionId,
+      tool: act.tool,
+      label: act.label,
+      argumentsJson: JSON.stringify(act.argumentsObj),
+      risk: act.risk,
+      status: isApproved ? 'approved' : 'rejected',
+      requestedBy: actor.subject,
+      decidedBy: 'vants-auto-judge',
+      decisionNote: `${labelBadge} (${judge.score}/100) · ${judge.explanation}`,
+      createdAt: nowIso,
+      decidedAt: nowIso,
+    });
+
+    await store.appendAudit({
+      logId: `aud_${crypto.randomUUID()}`,
+      tenantId: actor.tenantId,
+      missionId,
+      actorSub: 'vants-auto-judge',
+      tool: act.tool,
+      policyDecision: isApproved ? (execRes.executed ? 'auto_executed' : 'auto_approved') : 'auto_rejected',
+      reason: judge.reason,
+      createdAt: nowIso,
+    });
+  }
+
+  const missionStatus = autoRejected > 0 && autoApproved === 0 ? 'rejected' : 'completed';
+  const aiHeader = plan.modelUsed && plan.modelUsed !== 'deterministic' ? `[${plan.modelUsed}] ` : '';
+  const aiBody = plan.deliverable ? `${plan.summary}\n\n${plan.deliverable}` : plan.summary;
+  const missionSummary =
+    missionStatus === 'rejected'
+      ? `Auto-Judge rechazo la orden (${decisions[0]?.score ?? 0}/100): ${decisions[0]?.explanation || 'bloqueada por politica.'}`
+      : `${aiHeader}${aiBody}`.slice(0, 1800);
+
+  const mission = {
+    missionId,
+    tenantId: actor.tenantId,
+    actorSub: actor.subject,
+    sourceApp,
+    prompt,
+    game,
+    language,
+    status: missionStatus,
+    summary: missionSummary,
+    selectedAgents: plan.selectedAgents,
+    approvalsPending: 0,
+    traceId,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  await store.saveMissionAndIdem(keyHash, mission);
+
+  return {
+    status: 202,
+    body: {
+      missionId,
+      status: missionStatus,
+      approvalMode: 'autonomous',
+      modelUsed: plan.modelUsed,
+      autoJudged: true,
+      verdict: missionStatus === 'rejected' ? 'rejected_auto' : 'approved_auto',
+      decisions,
+      summary: missionSummary,
+      aiDeliverable: missionStatus === 'rejected' ? '' : plan.deliverable || '',
+      traceId,
+      statusUrl: `/api/v1/missions/${missionId}`,
+    },
+  };
+}
+
+export function createProductionGatewayHandler(customStore = null, customFetch = null) {
+  const fallbackMemStore = customStore || createMemoryStore();
+  const fetchImpl = customFetch || ((...a) => fetch(...a));
+  const jwksCache = { keys: null, loadedAt: 0 };
+
+  return {
+    async fetch(req, env = {}) {
+      const appEnv = String(env.APP_ENV || 'production').trim().toLowerCase();
+      const authMode = String(env.PREVIEW_AUTH_MODE || env.AUTH_MODE || 'vants_jwks').trim().toLowerCase();
+      const dryRun = boolEnv(env.DRY_RUN, false);
+      const externalActionsEnabled = boolEnv(env.EXTERNAL_ACTIONS_ENABLED, true);
+      const modelProvider = String(env.MODEL_PROVIDER || 'gemini').trim().toLowerCase();
+      const geminiModel = String(env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL;
+
+      const incomingTrace = (req.headers.get('x-trace-id') || '').trim();
+      const traceId = /^[a-zA-Z0-9_-]{8,128}$/.test(incomingTrace) ? incomingTrace : `tr_${crypto.randomUUID()}`;
+
+      if (appEnv === 'production' && authMode === 'fixture') {
+        return jsonResp({ code: 'INVALID_GATEWAY_CONFIG', message: 'Fixture auth strictly forbidden in production', traceId }, 500, traceId);
+      }
+
+      const store = env.GATEWAY_DB ? createD1Store(env.GATEWAY_DB) : fallbackMemStore;
+      const url = new URL(req.url);
+      const p = url.pathname.replace(/\/+$/, '') || '/';
+      const method = req.method.toUpperCase();
+
+      if (p === '/healthz' && method === 'GET') {
+        return jsonResp({ ok: true, service: 'vants-ai-gateway', env: appEnv, approvalMode: 'autonomous', dryRun }, 200, traceId);
+      }
+
+      if (p === '/readyz' && method === 'GET') {
+        return jsonResp(
+          {
+            ok: true,
+            service: 'vants-ai-gateway',
+            runtime: 'cloudflare-workers',
+            env: appEnv,
+            authMode: 'vants_jwks',
+            storeMode: store.mode,
+            modelProvider,
+            geminiModel: modelProvider === 'gemini' ? geminiModel : null,
+            hasGeminiKey: Boolean(String(env.GEMINI_API_KEY || '').trim()),
+            approvalMode: 'autonomous',
+            dryRun,
+            externalActionsEnabled,
+            busBound: Boolean(env.VANTS_BUS),
+            botBound: Boolean(env.VANTS_BOT),
+            intBound: Boolean(env.VANTS_INT),
+          },
+          200,
+          traceId,
+        );
+      }
+
+      const authRes = await authenticateProduction(req, env, fetchImpl, jwksCache);
+      if (!authRes.actor) {
+        return jsonResp({ code: authRes.error, message: 'Production authentication required', traceId }, authRes.status, traceId);
+      }
+      const actor = authRes.actor;
+
+      if (p === '/api/v1/agents' && method === 'GET') {
+        return jsonResp({ agents: AGENTS }, 200, traceId);
+      }
+
+      if (p === '/internal/v1/metrics' && method === 'GET') {
+        return jsonResp({ env: appEnv, approvalMode: 'autonomous', dryRun, storeMode: store.mode, ...(await store.counts()) }, 200, traceId);
+      }
+
+      if (p === '/api/v1/missions' && method === 'POST') {
+        const idemKey = (req.headers.get('idempotency-key') || '').trim();
+        if (idemKey.length < 16 || idemKey.length > 128) {
+          return jsonResp({ code: 'INVALID_IDEMPOTENCY_KEY', message: 'Idempotency-Key (16-128 chars) is required', traceId }, 400, traceId);
+        }
+        let body;
+        try { body = await req.json(); } catch { body = null; }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return jsonResp({ code: 'INVALID_BODY', message: 'JSON object body required', traceId }, 400, traceId);
+        }
+        for (const k of Object.keys(body)) {
+          if (FORBIDDEN_CLIENT_KEYS.has(k)) return jsonResp({ code: 'FORBIDDEN_CLIENT_TRUST_FIELD', message: `Field "${k}" is forbidden`, traceId }, 400, traceId);
+          if (!ALLOWED_MISSION_KEYS.has(k)) return jsonResp({ code: 'ADDITIONAL_PROPERTY_NOT_ALLOWED', message: `Unknown field "${k}"`, traceId }, 400, traceId);
+        }
+        const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+        if (prompt.length < 2 || prompt.length > 4000) return jsonResp({ code: 'INVALID_PROMPT', message: 'prompt must be 2..4000 chars', traceId }, 400, traceId);
+        const sourceApp = typeof body.sourceApp === 'string' ? body.sourceApp.trim().toLowerCase() : '';
+        if (!ALLOWED_SOURCE_APPS.has(sourceApp)) return jsonResp({ code: 'INVALID_SOURCE_APP', message: 'Invalid sourceApp', traceId }, 400, traceId);
+
+        const out = await runMissionPipeline({
+          store,
+          env,
+          fetchImpl,
+          actor,
+          prompt,
+          sourceApp,
+          targetAgent: body.targetAgent,
+          game: typeof body.game === 'string' ? body.game.trim().slice(0, 64) : undefined,
+          language: body.language === 'en' ? 'en' : 'es',
+          idemKey,
+          traceId,
+          dryRun,
+          externalActionsEnabled,
+        });
+        return jsonResp(out.body, out.status, traceId);
+      }
+
+      if (p === '/api/v1/missions' && method === 'GET') {
+        const status = (url.searchParams.get('status') || '').trim();
+        const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 25));
+        return jsonResp({ missions: await store.listMissions(actor.tenantId, status || undefined, limit) }, 200, traceId);
+      }
+
+      const mMatch = p.match(/^\/api\/v1\/missions\/([a-zA-Z0-9_-]+)$/);
+      if (mMatch && method === 'GET') {
+        const m = await store.getMission(mMatch[1]);
+        if (!m || m.tenantId !== actor.tenantId) return jsonResp({ code: 'MISSION_NOT_FOUND', message: 'Mission not found', traceId }, 404, traceId);
+        return jsonResp(m, 200, traceId);
+      }
+
+      if (p === '/api/v1/approvals' && method === 'GET') {
+        return jsonResp({ approvals: await store.listApprovals(actor.tenantId) }, 200, traceId);
+      }
+
+      if (p === '/api/v1/audit' && method === 'GET') {
+        return jsonResp({ events: await store.listAudit(actor.tenantId, 100) }, 200, traceId);
+      }
+
+      return jsonResp({ code: 'NOT_FOUND', message: `Route ${method} ${p} not found`, traceId }, 404, traceId);
+    },
+
+    async scheduled(_event, env = {}) {
+      const store = env.GATEWAY_DB ? createD1Store(env.GATEWAY_DB) : fallbackMemStore;
+      const ownProject = String(env.VANTS_BUS_PROJECT || 'vants-gateway').trim().toLowerCase();
+      const since = await store.getCursor();
+      const events = await fetchEventsFromVantsBus(env, since, 10);
+      if (!events.length) return { processed: 0, cursor: since };
+
+      let maxId = since;
+      let processed = 0;
+      const dryRun = boolEnv(env.DRY_RUN, false);
+      const externalActionsEnabled = boolEnv(env.EXTERNAL_ACTIONS_ENABLED, true);
+
+      for (const ev of events) {
+        const evIdNum = Number(ev?.id || 0);
+        if (evIdNum > maxId) maxId = evIdNum;
+
+        const producer = String(ev?.project || ev?.source || '').trim().toLowerCase();
+        const type = String(ev?.type || '').trim();
+        if (!type || producer === ownProject || !BUS_EVENT_ALLOWLIST.has(type)) continue;
+
+        const eventKey = `bus_${evIdNum || crypto.randomUUID()}`;
+        const claimed = await store.claimEvent({
+          eventId: eventKey,
+          producer: producer || 'vants-bus',
+          eventName: type,
+          tenantId: 'vants_org_main',
+          traceId: `cron_${eventKey}`,
+          receivedAt: new Date().toISOString(),
+        });
+        if (!claimed) continue;
+
+        const prompt = `Evento autonomo de ecosistema VANTS (${type}): ${JSON.stringify(ev.data || {}).slice(0, 600)}. Genera el reporte operativo seguro correspondiente.`;
+        await runMissionPipeline({
+          store,
+          env,
+          fetchImpl,
+          actor: {
+            subject: 'cron:vants-auto-gateway',
+            tenantId: 'vants_org_main',
+            role: 'platform_owner',
+            permissions: defaultPermsForRole('platform_owner'),
+            authType: 'cron',
+          },
+          prompt,
+          sourceApp: 'internal',
+          language: 'es',
+          idemKey: `cron_bus_event_${eventKey}_0000`,
+          traceId: `cron_${eventKey}`,
+          dryRun,
+          externalActionsEnabled,
+        });
+        processed += 1;
+      }
+
+      if (maxId > since) await store.setCursor(maxId);
+      return { processed, cursor: maxId };
+    },
+  };
+}
+
+export default createProductionGatewayHandler();
