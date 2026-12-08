@@ -20,7 +20,7 @@ export class GeminiServerModelGateway implements ModelGateway {
   private readonly ai: GoogleGenAI;
   private readonly modelName: string;
 
-  constructor(apiKey: string, modelName = 'gemini-2.5-flash') {
+  constructor(apiKey: string, modelName = 'gemini-3.5-flash-lite') {
     this.ai = new GoogleGenAI({ apiKey });
     this.modelName = modelName;
   }
@@ -50,7 +50,10 @@ export class GeminiServerModelGateway implements ModelGateway {
 
 export function createServerModelGateway(provider: 'mock' | 'gemini', env: NodeJS.ProcessEnv = process.env): ModelGateway {
   if (provider === 'gemini' && env.GEMINI_API_KEY) {
-    return new GeminiServerModelGateway(env.GEMINI_API_KEY, env.GATEWAY_GEMINI_MODEL || 'gemini-2.5-flash');
+    return new GeminiServerModelGateway(
+      env.GEMINI_API_KEY,
+      env.GEMINI_MODEL || env.GATEWAY_GEMINI_MODEL || 'gemini-3.5-flash-lite',
+    );
   }
   return new MockServerModelGateway();
 }
