@@ -6,14 +6,26 @@
 export type GatewayAppEnv = 'preview' | 'development' | 'production';
 export type GatewayAuthMode = 'vants_jwks' | 'fixture';
 export type GatewayModelProvider = 'mock' | 'gemini';
+export type GatewayStoreMode = 'memory' | 'firestore_admin';
+export type GatewayQueueMode = 'inline' | 'cloud_tasks';
 
 export interface GatewayConfig {
   appEnv: GatewayAppEnv;
   enabled: boolean;
+  legacyDispatchAdapterEnabled: boolean;
   dryRun: boolean;
   externalActionsEnabled: boolean;
   authMode: GatewayAuthMode;
   modelProvider: GatewayModelProvider;
+  storeMode: GatewayStoreMode;
+  queueMode: GatewayQueueMode;
+  gcpProjectId: string;
+  firestoreDatabaseId: string;
+  firestoreEmulatorHost: string;
+  cloudTasksQueuePath: string;
+  cloudTasksWorkerBaseUrl: string;
+  cloudTasksServiceAccount: string;
+  cloudRunAudience: string;
   authIssuer: string;
   authAudience: string;
   jwksUrl: string;
@@ -64,13 +76,42 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env): Gateway
     );
   }
 
+  const storeModeRaw = (env.GATEWAY_STORE_MODE || 'memory').trim().toLowerCase();
+  const storeMode: GatewayStoreMode = storeModeRaw === 'firestore_admin' ? 'firestore_admin' : 'memory';
+  const gcpProjectId = (env.GCP_PREVIEW_PROJECT_ID || env.GOOGLE_CLOUD_PROJECT || '').trim();
+  if (storeMode === 'firestore_admin' && !gcpProjectId) {
+    throw new Error('INVALID_GATEWAY_CONFIG: GCP_PREVIEW_PROJECT_ID is required when GATEWAY_STORE_MODE=firestore_admin');
+  }
+
+  const queueModeRaw = (env.GATEWAY_QUEUE_MODE || 'inline').trim().toLowerCase();
+  const queueMode: GatewayQueueMode = queueModeRaw === 'cloud_tasks' ? 'cloud_tasks' : 'inline';
+  const cloudTasksQueuePath = (env.CLOUD_TASKS_QUEUE_PATH || '').trim();
+  const cloudTasksWorkerBaseUrl = (env.CLOUD_TASKS_WORKER_BASE_URL || '').trim();
+  const cloudTasksServiceAccount = (env.CLOUD_TASKS_SERVICE_ACCOUNT || '').trim();
+  const cloudRunAudience = (env.CLOUD_RUN_AUDIENCE || cloudTasksWorkerBaseUrl).trim();
+  if (queueMode === 'cloud_tasks' && (!cloudTasksQueuePath || !cloudTasksWorkerBaseUrl || !cloudTasksServiceAccount)) {
+    throw new Error(
+      'INVALID_GATEWAY_CONFIG: CLOUD_TASKS_QUEUE_PATH, CLOUD_TASKS_WORKER_BASE_URL and CLOUD_TASKS_SERVICE_ACCOUNT are required when GATEWAY_QUEUE_MODE=cloud_tasks'
+    );
+  }
+
   return {
     appEnv,
     enabled: parseBool(env.VANTS_CORE_GATEWAY_ENABLED, true),
+    legacyDispatchAdapterEnabled: parseBool(env.LEGACY_DISPATCH_ADAPTER_ENABLED, appEnv !== 'production'),
     dryRun: parseBool(env.DRY_RUN, appEnv !== 'production'),
     externalActionsEnabled: parseBool(env.EXTERNAL_ACTIONS_ENABLED, false),
     authMode,
     modelProvider,
+    storeMode,
+    queueMode,
+    gcpProjectId,
+    firestoreDatabaseId: (env.FIRESTORE_DATABASE_ID || '(default)').trim(),
+    firestoreEmulatorHost: (env.FIRESTORE_EMULATOR_HOST || '').trim(),
+    cloudTasksQueuePath,
+    cloudTasksWorkerBaseUrl,
+    cloudTasksServiceAccount,
+    cloudRunAudience,
     authIssuer,
     authAudience,
     jwksUrl,

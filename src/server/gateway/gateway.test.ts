@@ -11,6 +11,16 @@ import {
 } from './auth/identity-provider';
 import { computeActionId, evaluateActionPolicy } from './policy/policy-engine';
 import { createGatewayRouter } from './router';
+import {
+  FirestoreAdminGatewayStore,
+  fromFirestoreFields,
+  toFirestoreFields,
+} from './repositories/firestore-admin';
+import {
+  CloudTasksOidcDispatcher,
+  buildCloudTasksHttpBody,
+  verifyCloudTasksOidcToken,
+} from './queue/cloud-tasks';
 
 function startTestGateway(envOverrides: NodeJS.ProcessEnv = {}) {
   const cfg = loadGatewayConfig({
@@ -328,6 +338,200 @@ test('POST /internal/v1/events: valida HMAC timing-safe, rechaza replay/firma in
       body: raw,
     });
     assert.equal(dupRes.status, 409);
+  } finally {
+    await gw.close();
+  }
+});
+
+test('PR-2 CloudTasksOidcDispatcher: payload mínimo solo con missionId (sin prompt/PII) y verificación OIDC RS256', async () => {
+  const body = buildCloudTasksHttpBody(
+    {
+      queuePath: 'projects/vants-preview/locations/us-central1/queues/gateway-missions',
+      workerBaseUrl: 'https://vants-ai-worker-preview.run.app',
+      serviceAccountEmail: 'vants-ai-preview-task-invoker@vants-preview.iam.gserviceaccount.com',
+    },
+    'msn_12345',
+    'tr_99999'
+  );
+  assert.equal(
+    body.task.httpRequest.url,
+    'https://vants-ai-worker-preview.run.app/internal/v1/missions/msn_12345/execute'
+  );
+  assert.equal(
+    body.task.httpRequest.oidcToken.serviceAccountEmail,
+    'vants-ai-preview-task-invoker@vants-preview.iam.gserviceaccount.com'
+  );
+  const decoded = JSON.parse(Buffer.from(body.task.httpRequest.body, 'base64').toString('utf8'));
+  assert.deepEqual(decoded, { missionId: 'msn_12345' });
+
+  let calledEndpoint = '';
+  const dispatcher = new CloudTasksOidcDispatcher({
+    queuePath: 'projects/vants-preview/locations/us-central1/queues/gateway-missions',
+    workerBaseUrl: 'https://vants-ai-worker-preview.run.app',
+    serviceAccountEmail: 'vants-ai-preview-task-invoker@vants-preview.iam.gserviceaccount.com',
+    getAccessToken: async () => 'fake-adc-token',
+    fetchImpl: (async (url: string) => {
+      calledEndpoint = url;
+      return new Response(JSON.stringify({ name: 'projects/vants-preview/tasks/t1' }), { status: 200 });
+    }) as typeof fetch,
+  });
+  const enq = await dispatcher.enqueueMission('msn_12345', 'tr_99999');
+  assert.equal(enq.mode, 'cloud_tasks');
+  assert.match(calledEndpoint, /cloudtasks\.googleapis\.com\/v2\/projects\/vants-preview/);
+
+  // Verificación criptográfica RS256 OIDC
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const jwk = { ...(publicKey.export({ format: 'jwk' }) as Record<string, unknown>), kid: 'gk1', alg: 'RS256' };
+  const signOidc = (payload: Record<string, unknown>) => {
+    const h = Buffer.from(JSON.stringify({ alg: 'RS256', kid: 'gk1' })).toString('base64url');
+    const p = Buffer.from(JSON.stringify(payload)).toString('base64url');
+    const s = crypto.sign('RSA-SHA256', Buffer.from(`${h}.${p}`), privateKey).toString('base64url');
+    return `${h}.${p}.${s}`;
+  };
+  const now = 1_800_000_000;
+  const goodOidc = signOidc({
+    iss: 'https://accounts.google.com',
+    aud: 'https://vants-ai-worker-preview.run.app',
+    email: 'vants-ai-preview-task-invoker@vants-preview.iam.gserviceaccount.com',
+    email_verified: true,
+    exp: now + 300,
+  });
+  const ok = await verifyCloudTasksOidcToken(goodOidc, {
+    expectedAudience: 'https://vants-ai-worker-preview.run.app',
+    expectedServiceAccountEmail: 'vants-ai-preview-task-invoker@vants-preview.iam.gserviceaccount.com',
+    nowSec: () => now,
+    fetchImpl: (async () => new Response(JSON.stringify({ keys: [jwk] }), { status: 200 })) as typeof fetch,
+  });
+  assert.equal(ok.ok, true);
+
+  const wrongSa = signOidc({
+    iss: 'https://accounts.google.com',
+    aud: 'https://vants-ai-worker-preview.run.app',
+    email: 'attacker@evil.iam.gserviceaccount.com',
+    email_verified: true,
+    exp: now + 300,
+  });
+  const bad = await verifyCloudTasksOidcToken(wrongSa, {
+    expectedAudience: 'https://vants-ai-worker-preview.run.app',
+    expectedServiceAccountEmail: 'vants-ai-preview-task-invoker@vants-preview.iam.gserviceaccount.com',
+    nowSec: () => now,
+    fetchImpl: (async () => new Response(JSON.stringify({ keys: [jwk] }), { status: 200 })) as typeof fetch,
+  });
+  assert.equal(bad.ok, false);
+  assert.equal(bad.reason, 'invalid_service_account');
+});
+
+test('PR-2 FirestoreAdminGatewayStore: serialización REST, precondición atómica de eventos y aprobaciones one-shot', async () => {
+  const fields = toFirestoreFields({ missionId: 'msn_1', count: 3, ok: true, tags: ['a', 'b'], meta: { x: 1.5 } });
+  const roundtrip = fromFirestoreFields(fields);
+  assert.deepEqual(roundtrip, { missionId: 'msn_1', count: 3, ok: true, tags: ['a', 'b'], meta: { x: 1.5 } });
+
+  const docs = new Map<string, { fields: Record<string, unknown>; updateTime: string }>();
+  const fakeFetch = (async (url: string, init?: RequestInit) => {
+    const cleanUrl = url.split('?')[0];
+    const query = url.includes('?') ? url.split('?')[1] : '';
+    const method = (init?.method || 'GET').toUpperCase();
+    if (method === 'GET') {
+      const hit = docs.get(cleanUrl);
+      if (!hit) return new Response('not found', { status: 404 });
+      return new Response(JSON.stringify(hit), { status: 200 });
+    }
+    if (method === 'PATCH') {
+      if (query.includes('currentDocument.exists=false') && docs.has(cleanUrl)) {
+        return new Response('already exists', { status: 409 });
+      }
+      const parsed = JSON.parse(String(init?.body || '{}')) as { fields: Record<string, unknown> };
+      const updateTime = `2026-12-08T00:00:0${docs.size}Z`;
+      docs.set(cleanUrl, { fields: parsed.fields, updateTime });
+      return new Response(JSON.stringify({ fields: parsed.fields, updateTime }), { status: 200 });
+    }
+    return new Response('method', { status: 405 });
+  }) as typeof fetch;
+
+  const store = new FirestoreAdminGatewayStore({
+    projectId: 'vants-preview-test',
+    emulatorHost: '127.0.0.1:8080',
+    fetchImpl: fakeFetch,
+  });
+
+  const c1 = await store.claimEventAtomic({
+    eventId: 'evt_fs_0001',
+    producer: 'preview-fixture',
+    eventName: 'player.registered',
+    schemaVersion: 1,
+    tenantId: 't1',
+    traceId: 'tr1',
+    status: 'accepted',
+    receivedAt: new Date().toISOString(),
+  });
+  assert.equal(c1.claimed, true);
+  const c2 = await store.claimEventAtomic({
+    eventId: 'evt_fs_0001',
+    producer: 'preview-fixture',
+    eventName: 'player.registered',
+    schemaVersion: 1,
+    tenantId: 't1',
+    traceId: 'tr1',
+    status: 'accepted',
+    receivedAt: new Date().toISOString(),
+  });
+  assert.equal(c2.claimed, false);
+
+  await store.putApproval({
+    approvalId: 'apr_fs_1',
+    missionId: 'msn_fs_1',
+    tenantId: 't1',
+    actionId: 'act_1',
+    tool: 'publish_discord_alert',
+    label: 'Publicar',
+    argumentsJson: '{}',
+    risk: 'high',
+    status: 'pending',
+    requestedBy: 'u1',
+    createdAt: new Date().toISOString(),
+  });
+  const d1 = await store.decideApprovalAtomic({
+    approvalId: 'apr_fs_1',
+    tenantId: 't1',
+    decision: 'approved',
+    decidedBy: 'owner_1',
+  });
+  assert.equal(d1.ok, true);
+  const d2 = await store.decideApprovalAtomic({
+    approvalId: 'apr_fs_1',
+    tenantId: 't1',
+    decision: 'rejected',
+    decidedBy: 'owner_1',
+  });
+  assert.equal(d2.ok, false);
+  if (!d2.ok) assert.equal(d2.code, 'ALREADY_DECIDED');
+});
+
+test('PR-2 compatibilidad temporal POST /api/vants/dispatch: exige auth y deriva tenant/rol del servidor', async () => {
+  const gw = startTestGateway();
+  try {
+    const unauth = await fetch(`${gw.baseUrl}/api/vants/dispatch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: 'Analiza torneo Valorant', userRole: 'platform_owner', organizationId: 'fake_org' }),
+    });
+    assert.equal(unauth.status, 401);
+
+    const res = await fetch(`${gw.baseUrl}/api/vants/dispatch`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer preview-player-token',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ prompt: 'Analiza telemetria de jugador Valorant', userRole: 'platform_owner', organizationId: 'spoofed' }),
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { ok: boolean; mode: string; tenantId: string; role: string; dryRun: boolean };
+    assert.equal(body.ok, true);
+    assert.equal(body.mode, 'gateway_v1');
+    assert.equal(body.tenantId, 'tenant_preview_alpha');
+    assert.equal(body.role, 'player');
+    assert.equal(body.dryRun, true);
   } finally {
     await gw.close();
   }

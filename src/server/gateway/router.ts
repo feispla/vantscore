@@ -1,5 +1,5 @@
 /**
- * VANTS AI Gateway Express Router (PR-1 · gateway.openapi.yaml + gateway-event-v1).
+ * VANTS AI Gateway Express Router (PR-1 + PR-2).
  * -----------------------------------------------------------------------------
  * Endpoints:
  *   GET  /healthz
@@ -12,8 +12,9 @@
  *   GET  /api/v1/approvals
  *   POST /api/v1/approvals/:approvalId/decision
  *   GET  /api/v1/audit
- *   POST /internal/v1/missions/:missionId/execute
- *   POST /internal/v1/events
+ *   POST /api/vants/dispatch   (compatibilidad temporal autenticada cuando está habilitada)
+ *   POST /internal/v1/missions/:missionId/execute  (Cloud Tasks OIDC o token interno Preview)
+ *   POST /internal/v1/events   (VANTS-BUS HMAC-SHA256 + deduplicación gateway_event_inbox)
  *   GET  /internal/v1/metrics
  */
 import crypto from 'node:crypto';
@@ -31,6 +32,18 @@ import {
 } from './auth/identity-provider';
 import { createServerModelGateway } from './model/server-model-gateway';
 import { evaluateActionPolicy } from './policy/policy-engine';
+import {
+  FirestoreAdminGatewayStore,
+  InMemoryGatewayStore,
+  type GatewayStore,
+  type StoredGatewayMission,
+} from './repositories/firestore-admin';
+import {
+  CloudTasksOidcDispatcher,
+  InlinePreviewTaskDispatcher,
+  verifyCloudTasksOidcToken,
+  type TaskDispatcher,
+} from './queue/cloud-tasks';
 
 declare global {
   namespace Express {
@@ -99,59 +112,20 @@ const EXTENDED_AGENTS: Array<{ id: string; label: string; status: 'available' | 
   { id: 'support', label: 'SupportAgent', status: 'available', capabilities: ['tickets', 'faq', 'triage'] },
 ];
 
-export interface StoredGatewayMission {
-  missionId: string;
-  tenantId: string;
-  actorSub: string;
-  sourceApp: string;
-  prompt: string;
-  game?: string;
-  language: 'es' | 'en';
-  status: 'queued' | 'planning' | 'running' | 'pending_approval' | 'completed' | 'failed' | 'cancelled' | 'expired';
-  summary?: string;
-  selectedAgents: string[];
-  approvalsPending: number;
-  traceId: string;
-  createdAt: string;
-  updatedAt: string;
-  cancelled?: boolean;
-}
-
-export interface StoredGatewayApproval {
-  approvalId: string;
-  missionId: string;
-  tenantId: string;
-  actionId: string;
-  tool: string;
-  label: string;
-  argumentsJson: string;
-  risk: 'low' | 'medium' | 'high';
-  status: 'pending' | 'approved' | 'rejected';
-  requestedBy: string;
-  decidedBy?: string;
-  decisionNote?: string;
-  createdAt: string;
-  decidedAt?: string;
-}
-
-export interface StoredGatewayAudit {
-  logId: string;
-  tenantId: string;
-  missionId: string;
-  actorSub: string;
-  tool: string;
-  policyDecision: string;
-  reason: string;
-  createdAt: string;
-}
-
 export interface GatewayRouterOptions {
   config: GatewayConfig;
   identityProvider?: IdentityProvider;
+  store?: GatewayStore;
+  taskDispatcher?: TaskDispatcher;
+  oidcFetchImpl?: typeof fetch;
 }
 
 function sendError(res: Response, status: number, code: string, message: string, traceId: string): void {
   res.status(status).json({ code, message, traceId });
+}
+
+function hashIdempotencyKey(tenantId: string, actorSub: string, idemKey: string): string {
+  return crypto.createHash('sha256').update(`${tenantId}|${actorSub}|${idemKey}`).digest('hex').slice(0, 48);
 }
 
 export function createGatewayRouter(options: GatewayRouterOptions): Router {
@@ -168,24 +142,41 @@ export function createGatewayRouter(options: GatewayRouterOptions): Router {
           jwksUrl: config.jwksUrl,
         }));
 
-  const repo = new LocalMissionRepository();
+  const store: GatewayStore =
+    options.store ??
+    (config.storeMode === 'firestore_admin'
+      ? new FirestoreAdminGatewayStore({
+          projectId: config.gcpProjectId,
+          databaseId: config.firestoreDatabaseId,
+          emulatorHost: config.firestoreEmulatorHost,
+        })
+      : new InMemoryGatewayStore());
+
+  const taskDispatcher: TaskDispatcher =
+    options.taskDispatcher ??
+    (config.queueMode === 'cloud_tasks'
+      ? new CloudTasksOidcDispatcher({
+          queuePath: config.cloudTasksQueuePath,
+          workerBaseUrl: config.cloudTasksWorkerBaseUrl,
+          serviceAccountEmail: config.cloudTasksServiceAccount,
+          audience: config.cloudRunAudience,
+        })
+      : new InlinePreviewTaskDispatcher());
+
+  const coreRepo = new LocalMissionRepository();
   const modelGateway = createServerModelGateway(config.modelProvider);
-  const orchestrator = new VantsOrchestrator(repo, modelGateway, undefined, {
+  const orchestrator = new VantsOrchestrator(coreRepo, modelGateway, undefined, {
     agentTimeoutMs: config.maxAgentRuntimeMs,
     tokenBudget: config.maxMissionTokens,
   });
 
-  const missions = new Map<string, StoredGatewayMission>();
-  const idempotencyIndex = new Map<string, string>();
-  const approvals = new Map<string, StoredGatewayApproval>();
-  const auditLogs: StoredGatewayAudit[] = [];
-  const processedEvents = new Set<string>();
   const metrics = {
     missionsCreated: 0,
     missionsExecuted: 0,
     eventsAccepted: 0,
     eventsDeduplicated: 0,
     approvalsDecided: 0,
+    legacyDispatches: 0,
   };
 
   // Request-ID / Trace-ID middleware
@@ -223,39 +214,13 @@ export function createGatewayRouter(options: GatewayRouterOptions): Router {
     }
   };
 
-  // ── Public Health & Readiness ──────────────────────────────────────────────
+  async function executeMissionRecord(missionId: string, actor: VerifiedActor): Promise<StoredGatewayMission | null> {
+    const record = await store.getMission(missionId);
+    if (!record || record.cancelled || record.status === 'cancelled') return record;
 
-  router.get('/healthz', (_req: Request, res: Response) => {
-    res.status(200).json({
-      ok: true,
-      service: 'vants-ai-gateway',
-      env: config.appEnv,
-      dryRun: config.dryRun,
-    });
-  });
-
-  router.get('/readyz', (_req: Request, res: Response) => {
-    const ready = config.enabled;
-    res.status(ready ? 200 : 503).json({
-      ok: ready,
-      service: 'vants-ai-gateway',
-      env: config.appEnv,
-      authMode: config.authMode,
-      modelProvider: config.modelProvider,
-      externalActionsEnabled: config.externalActionsEnabled,
-    });
-  });
-
-  // ── Authenticated /api/v1/* ────────────────────────────────────────────────
-
-  router.get('/api/v1/agents', requireAuth, (_req: Request, res: Response) => {
-    res.status(200).json({ agents: EXTENDED_AGENTS });
-  });
-
-  async function executeMissionRecord(record: StoredGatewayMission, actor: VerifiedActor): Promise<StoredGatewayMission> {
-    if (record.cancelled || record.status === 'cancelled') return record;
     record.status = 'running';
     record.updatedAt = new Date().toISOString();
+    await store.putMission(record);
 
     try {
       const outcome = await orchestrator.executeMission({
@@ -280,7 +245,7 @@ export function createGatewayRouter(options: GatewayRouterOptions): Router {
           dryRun: config.dryRun,
           externalActionsEnabled: config.externalActionsEnabled,
         });
-        auditLogs.push({
+        await store.appendAudit({
           logId: `aud_${crypto.randomUUID()}`,
           tenantId: record.tenantId,
           missionId: record.missionId,
@@ -293,7 +258,7 @@ export function createGatewayRouter(options: GatewayRouterOptions): Router {
         if (evalRes.decision === 'approval' || evalRes.decision === 'consent') {
           pendingApprovals += 1;
           const approvalId = `apr_${crypto.randomUUID()}`;
-          approvals.set(approvalId, {
+          await store.putApproval({
             approvalId,
             missionId: record.missionId,
             tenantId: record.tenantId,
@@ -312,15 +277,49 @@ export function createGatewayRouter(options: GatewayRouterOptions): Router {
       record.selectedAgents = outcome.mission.selectedAgents;
       record.summary = outcome.mission.consolidatedSummary.slice(0, 4000);
       record.approvalsPending = pendingApprovals;
-      record.status = pendingApprovals > 0 ? 'pending_approval' : outcome.mission.status === 'failed' ? 'failed' : 'completed';
+      record.status =
+        pendingApprovals > 0 ? 'pending_approval' : outcome.mission.status === 'failed' ? 'failed' : 'completed';
       record.updatedAt = new Date().toISOString();
+      await store.putMission(record);
       metrics.missionsExecuted += 1;
     } catch {
       record.status = 'failed';
       record.updatedAt = new Date().toISOString();
+      await store.putMission(record);
     }
     return record;
   }
+
+  // ── Public Health & Readiness ──────────────────────────────────────────────
+
+  router.get('/healthz', (_req: Request, res: Response) => {
+    res.status(200).json({
+      ok: true,
+      service: 'vants-ai-gateway',
+      env: config.appEnv,
+      dryRun: config.dryRun,
+    });
+  });
+
+  router.get('/readyz', (_req: Request, res: Response) => {
+    const ready = config.enabled;
+    res.status(ready ? 200 : 503).json({
+      ok: ready,
+      service: 'vants-ai-gateway',
+      env: config.appEnv,
+      authMode: config.authMode,
+      storeMode: store.mode,
+      queueMode: config.queueMode,
+      modelProvider: config.modelProvider,
+      externalActionsEnabled: config.externalActionsEnabled,
+    });
+  });
+
+  // ── Authenticated /api/v1/* ────────────────────────────────────────────────
+
+  router.get('/api/v1/agents', requireAuth, (_req: Request, res: Response) => {
+    res.status(200).json({ agents: EXTENDED_AGENTS });
+  });
 
   router.post('/api/v1/missions', requireAuth, async (req: Request, res: Response) => {
     const traceId = req.gatewayTraceId!;
@@ -332,7 +331,10 @@ export function createGatewayRouter(options: GatewayRouterOptions): Router {
       return;
     }
 
-    const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? (req.body as Record<string, unknown>) : null;
+    const body =
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : null;
     if (!body) {
       sendError(res, 400, 'INVALID_BODY', 'JSON object body is required', traceId);
       return;
@@ -368,29 +370,37 @@ export function createGatewayRouter(options: GatewayRouterOptions): Router {
     const language = body.language === 'en' ? 'en' : 'es';
     const game = typeof body.game === 'string' ? body.game.trim().slice(0, 64) : undefined;
     if (body.context !== undefined) {
-      if (!body.context || typeof body.context !== 'object' || Array.isArray(body.context) || Object.keys(body.context).length > 30) {
+      if (
+        !body.context ||
+        typeof body.context !== 'object' ||
+        Array.isArray(body.context) ||
+        Object.keys(body.context).length > 30
+      ) {
         sendError(res, 400, 'INVALID_CONTEXT', 'context must be an object with at most 30 properties', traceId);
         return;
       }
     }
 
-    const scopedIdem = `${actor.tenantId}:${actor.subject}:${idemKey}`;
-    const existingId = idempotencyIndex.get(scopedIdem);
-    if (existingId && missions.has(existingId)) {
-      const existing = missions.get(existingId)!;
-      res.status(202).json({
-        missionId: existing.missionId,
-        status: 'queued',
-        traceId: existing.traceId,
-        statusUrl: `/api/v1/missions/${existing.missionId}`,
-      });
-      return;
+    const keyHash = hashIdempotencyKey(actor.tenantId, actor.subject, idemKey);
+    const existingId = await store.getIdempotentMissionId(keyHash);
+    if (existingId) {
+      const existing = await store.getMission(existingId);
+      if (existing) {
+        res.status(202).json({
+          missionId: existing.missionId,
+          status: 'queued',
+          traceId: existing.traceId,
+          statusUrl: `/api/v1/missions/${existing.missionId}`,
+        });
+        return;
+      }
     }
 
     const nowIso = new Date().toISOString();
     const missionId = `msn_${crypto.randomUUID()}`;
     const record: StoredGatewayMission = {
       missionId,
+      schemaVersion: 1,
       tenantId: actor.tenantId,
       actorSub: actor.subject,
       sourceApp,
@@ -405,13 +415,12 @@ export function createGatewayRouter(options: GatewayRouterOptions): Router {
       updatedAt: nowIso,
     };
 
-    missions.set(missionId, record);
-    idempotencyIndex.set(scopedIdem, missionId);
+    await store.putMission(record);
+    await store.saveIdempotentMissionId(keyHash, missionId, actor.tenantId, actor.subject);
     metrics.missionsCreated += 1;
 
-    // En preview ejecutamos de forma asíncrona en background para preservar contrato 202 queued.
-    setImmediate(() => {
-      void executeMissionRecord(record, actor);
+    await taskDispatcher.enqueueMission(missionId, traceId, async () => {
+      await executeMissionRecord(missionId, actor);
     });
 
     res.status(202).json({
@@ -422,21 +431,18 @@ export function createGatewayRouter(options: GatewayRouterOptions): Router {
     });
   });
 
-  router.get('/api/v1/missions', requireAuth, (req: Request, res: Response) => {
+  router.get('/api/v1/missions', requireAuth, async (req: Request, res: Response) => {
     const actor = req.gatewayActor!;
     const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim() : '';
     const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 25));
-    const list = [...missions.values()]
-      .filter((m) => m.tenantId === actor.tenantId && (!statusFilter || m.status === statusFilter))
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .slice(0, limit);
+    const list = await store.listMissions(actor.tenantId, statusFilter || undefined, limit);
     res.status(200).json({ missions: list });
   });
 
-  router.get('/api/v1/missions/:missionId', requireAuth, (req: Request, res: Response) => {
+  router.get('/api/v1/missions/:missionId', requireAuth, async (req: Request, res: Response) => {
     const actor = req.gatewayActor!;
     const traceId = req.gatewayTraceId!;
-    const m = missions.get(req.params.missionId);
+    const m = await store.getMission(req.params.missionId);
     if (!m || m.tenantId !== actor.tenantId) {
       sendError(res, 404, 'MISSION_NOT_FOUND', 'Mission not found', traceId);
       return;
@@ -453,10 +459,10 @@ export function createGatewayRouter(options: GatewayRouterOptions): Router {
     });
   });
 
-  router.post('/api/v1/missions/:missionId/cancel', requireAuth, (req: Request, res: Response) => {
+  router.post('/api/v1/missions/:missionId/cancel', requireAuth, async (req: Request, res: Response) => {
     const actor = req.gatewayActor!;
     const traceId = req.gatewayTraceId!;
-    const m = missions.get(req.params.missionId);
+    const m = await store.getMission(req.params.missionId);
     if (!m || m.tenantId !== actor.tenantId) {
       sendError(res, 404, 'MISSION_NOT_FOUND', 'Mission not found', traceId);
       return;
@@ -468,73 +474,151 @@ export function createGatewayRouter(options: GatewayRouterOptions): Router {
     m.cancelled = true;
     m.status = 'cancelled';
     m.updatedAt = new Date().toISOString();
+    await store.putMission(m);
     res.status(200).json({ missionId: m.missionId, status: m.status, traceId });
   });
 
-  router.get('/api/v1/approvals', requireAuth, (req: Request, res: Response) => {
+  router.get('/api/v1/approvals', requireAuth, async (req: Request, res: Response) => {
     const actor = req.gatewayActor!;
-    const list = [...approvals.values()].filter((a) => a.tenantId === actor.tenantId);
+    const list = await store.listApprovals(actor.tenantId);
     res.status(200).json({ approvals: list });
   });
 
-  router.post('/api/v1/approvals/:approvalId/decision', requireAuth, (req: Request, res: Response) => {
+  router.post('/api/v1/approvals/:approvalId/decision', requireAuth, async (req: Request, res: Response) => {
     const actor = req.gatewayActor!;
     const traceId = req.gatewayTraceId!;
-    const item = approvals.get(req.params.approvalId);
-    if (!item || item.tenantId !== actor.tenantId) {
-      sendError(res, 404, 'APPROVAL_NOT_FOUND', 'Approval request not found', traceId);
-      return;
-    }
-    if (item.status !== 'pending') {
-      sendError(res, 409, 'ALREADY_DECIDED', `Approval already ${item.status}`, traceId);
-      return;
-    }
     const decisionRaw = typeof req.body?.decision === 'string' ? req.body.decision.trim().toLowerCase() : '';
     if (decisionRaw !== 'approve' && decisionRaw !== 'reject') {
       sendError(res, 400, 'INVALID_DECISION', 'decision must be "approve" or "reject"', traceId);
       return;
     }
-    item.status = decisionRaw === 'approve' ? 'approved' : 'rejected';
-    item.decidedBy = actor.subject;
-    item.decisionNote = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 500) : undefined;
-    item.decidedAt = new Date().toISOString();
-    metrics.approvalsDecided += 1;
 
-    const parent = missions.get(item.missionId);
+    const result = await store.decideApprovalAtomic({
+      approvalId: req.params.approvalId,
+      tenantId: actor.tenantId,
+      decision: decisionRaw === 'approve' ? 'approved' : 'rejected',
+      decidedBy: actor.subject,
+      decisionNote: typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 500) : undefined,
+    });
+
+    if (!result.ok) {
+      if (result.code === 'NOT_FOUND') {
+        sendError(res, 404, 'APPROVAL_NOT_FOUND', 'Approval request not found', traceId);
+        return;
+      }
+      sendError(res, 409, 'ALREADY_DECIDED', 'Approval has already been decided', traceId);
+      return;
+    }
+
+    metrics.approvalsDecided += 1;
+    const parent = await store.getMission(result.approval.missionId);
     if (parent) {
-      parent.approvalsPending = [...approvals.values()].filter(
+      const tenantApprovals = await store.listApprovals(actor.tenantId);
+      parent.approvalsPending = tenantApprovals.filter(
         (a) => a.missionId === parent.missionId && a.status === 'pending'
       ).length;
       if (parent.approvalsPending === 0 && parent.status === 'pending_approval') {
         parent.status = 'completed';
         parent.updatedAt = new Date().toISOString();
       }
+      await store.putMission(parent);
     }
 
     res.status(200).json({
-      approvalId: item.approvalId,
-      status: item.status,
+      approvalId: result.approval.approvalId,
+      status: result.approval.status,
       dryRun: config.dryRun,
       traceId,
     });
   });
 
-  router.get('/api/v1/audit', requireAuth, (req: Request, res: Response) => {
+  router.get('/api/v1/audit', requireAuth, async (req: Request, res: Response) => {
     const actor = req.gatewayActor!;
-    const logs = auditLogs.filter((l) => l.tenantId === actor.tenantId).slice(-100);
+    const logs = await store.listAudit(actor.tenantId, 100);
     res.status(200).json({ events: logs });
   });
 
-  // ── Internal Endpoints (Cloud Tasks / VANTS-BUS HMAC) ──────────────────────
+  // ── Compatibilidad temporal autenticada: POST /api/vants/dispatch ──────────
+
+  if (config.legacyDispatchAdapterEnabled) {
+    router.post('/api/vants/dispatch', requireAuth, async (req: Request, res: Response) => {
+      const traceId = req.gatewayTraceId!;
+      const actor = req.gatewayActor!;
+      const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+      if (prompt.length < 2 || prompt.length > config.maxPromptLength) {
+        sendError(res, 400, 'INVALID_ARGUMENT', `prompt must be 2..${config.maxPromptLength} characters`, traceId);
+        return;
+      }
+
+      // Nunca confía en userRole ni organizationId del body: deriva todo del actor verificado.
+      const nowIso = new Date().toISOString();
+      const missionId = `msn_${crypto.randomUUID()}`;
+      const record: StoredGatewayMission = {
+        missionId,
+        schemaVersion: 1,
+        tenantId: actor.tenantId,
+        actorSub: actor.subject,
+        sourceApp: 'web',
+        prompt,
+        language: 'es',
+        status: 'queued',
+        selectedAgents: [],
+        approvalsPending: 0,
+        traceId,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      await store.putMission(record);
+      metrics.missionsCreated += 1;
+      metrics.legacyDispatches += 1;
+
+      const completed = await executeMissionRecord(missionId, actor);
+      res.status(200).json({
+        ok: true,
+        mode: 'gateway_v1',
+        engineMode: 'server_gateway',
+        missionId,
+        traceId,
+        dryRun: config.dryRun,
+        tenantId: actor.tenantId,
+        role: actor.role,
+        status: completed?.status ?? 'failed',
+        selectedAgents: completed?.selectedAgents ?? [],
+        summary: completed?.summary ?? '',
+        approvalsPending: completed?.approvalsPending ?? 0,
+      });
+    });
+  }
+
+  // ── Internal Endpoints (Cloud Tasks OIDC / VANTS-BUS HMAC) ─────────────────
 
   router.post('/internal/v1/missions/:missionId/execute', async (req: Request, res: Response) => {
     const traceId = req.gatewayTraceId!;
     const auth = req.header('authorization') || '';
-    if (!config.internalExecutorToken || auth !== `Bearer ${config.internalExecutorToken}`) {
-      sendError(res, 401, 'UNAUTHORIZED_INTERNAL', 'Invalid internal executor credentials', traceId);
+    if (!auth.startsWith('Bearer ')) {
+      sendError(res, 401, 'UNAUTHORIZED_INTERNAL', 'Missing internal Bearer token', traceId);
       return;
     }
-    const m = missions.get(req.params.missionId);
+    const bearer = auth.slice(7).trim();
+
+    let authorized = false;
+    if (config.cloudTasksServiceAccount && config.cloudRunAudience) {
+      const oidcCheck = await verifyCloudTasksOidcToken(bearer, {
+        expectedAudience: config.cloudRunAudience,
+        expectedServiceAccountEmail: config.cloudTasksServiceAccount,
+        fetchImpl: options.oidcFetchImpl,
+      });
+      authorized = oidcCheck.ok;
+    }
+    if (!authorized && config.appEnv !== 'production' && config.internalExecutorToken && bearer === config.internalExecutorToken) {
+      authorized = true;
+    }
+    if (!authorized) {
+      sendError(res, 401, 'UNAUTHORIZED_INTERNAL', 'Invalid Cloud Tasks OIDC or internal credentials', traceId);
+      return;
+    }
+
+    const m = await store.getMission(req.params.missionId);
     if (!m) {
       sendError(res, 404, 'MISSION_NOT_FOUND', 'Mission not found', traceId);
       return;
@@ -543,7 +627,7 @@ export function createGatewayRouter(options: GatewayRouterOptions): Router {
       sendError(res, 409, 'ALREADY_EXECUTED', `Mission already ${m.status}`, traceId);
       return;
     }
-    await executeMissionRecord(m, {
+    await executeMissionRecord(m.missionId, {
       subject: m.actorSub,
       tenantId: m.tenantId,
       role: 'service_agent',
@@ -554,7 +638,7 @@ export function createGatewayRouter(options: GatewayRouterOptions): Router {
     res.status(204).end();
   });
 
-  router.post('/internal/v1/events', (req: Request, res: Response) => {
+  router.post('/internal/v1/events', async (req: Request, res: Response) => {
     const traceId = req.gatewayTraceId!;
     const rawBody = typeof req.body === 'string' ? req.body : JSON.stringify(req.body ?? {});
     const check = verifyVantsBusHmac(
@@ -594,13 +678,22 @@ export function createGatewayRouter(options: GatewayRouterOptions): Router {
       return;
     }
 
-    if (processedEvents.has(eventId)) {
+    const claim = await store.claimEventAtomic({
+      eventId,
+      producer,
+      eventName,
+      schemaVersion: 1,
+      tenantId,
+      traceId,
+      status: 'accepted',
+      receivedAt: new Date().toISOString(),
+    });
+    if (!claim.claimed) {
       metrics.eventsDeduplicated += 1;
       sendError(res, 409, 'DUPLICATE_EVENT', `Event ${eventId} already processed`, traceId);
       return;
     }
 
-    processedEvents.add(eventId);
     metrics.eventsAccepted += 1;
     res.status(202).json({
       accepted: true,
@@ -611,13 +704,15 @@ export function createGatewayRouter(options: GatewayRouterOptions): Router {
     });
   });
 
-  router.get('/internal/v1/metrics', requireAuth, (_req: Request, res: Response) => {
+  router.get('/internal/v1/metrics', requireAuth, async (_req: Request, res: Response) => {
+    const counts = await store.countStats();
     res.status(200).json({
       env: config.appEnv,
       dryRun: config.dryRun,
+      storeMode: store.mode,
+      queueMode: config.queueMode,
       ...metrics,
-      storedMissions: missions.size,
-      pendingApprovals: [...approvals.values()].filter((a) => a.status === 'pending').length,
+      ...counts,
     });
   });
 
