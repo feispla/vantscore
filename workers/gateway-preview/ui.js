@@ -392,7 +392,7 @@ export function renderPreviewConsoleHtml() {
       body: JSON.stringify(payload),
     });
     const isGood = res.ok && res.data.verdict !== 'rejected_auto';
-    showToast('HTTP ' + res.status + ' · Veredicto: ' + (res.data.verdict || res.data.code || 'ok') + '\\n' + JSON.stringify(res.data, null, 2), isGood);
+    showToast('HTTP ' + res.status + ' · Veredicto: ' + (res.data.verdict || res.data.code || 'ok') + String.fromCharCode(10) + JSON.stringify(res.data, null, 2), isGood);
     if (res.ok) await loadAll();
   });
 

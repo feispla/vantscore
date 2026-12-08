@@ -20,6 +20,9 @@ const env = {
   const html = await ui.text();
   assert.match(html, /VANTS Command · AI Gateway Preview/);
   assert.match(html, /AUTO-JUDGE = ON/);
+  const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch, 'Preview Console must include inline script');
+  new Function(scriptMatch[1]);
 
   const h = await worker.fetch(new Request('https://preview.internal/healthz'), env);
   assert.equal(h.status, 200);
