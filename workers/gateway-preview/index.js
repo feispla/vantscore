@@ -313,7 +313,7 @@ function planDeterministic(prompt, targetAgent) {
   return { selectedAgents, proposedActions, summary, deliverable: '', modelUsed: 'deterministic' };
 }
 
-const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+const DEFAULT_GEMINI_MODEL = 'gemini-flash-lite-latest';
 const ALLOWED_AGENT_IDS = new Set(AGENTS.map((a) => a.id));
 
 function safeParseJsonObject(rawText) {
