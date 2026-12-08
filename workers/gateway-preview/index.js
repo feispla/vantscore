@@ -310,7 +310,128 @@ function planDeterministic(prompt, targetAgent) {
 
   const selectedAgents = [...agents];
   const summary = `Plan determinista (${selectedAgents.join(', ')}): ${proposedActions.length} accion(es) evaluadas por el Gateway.`;
-  return { selectedAgents, proposedActions, summary };
+  return { selectedAgents, proposedActions, summary, deliverable: '', modelUsed: 'deterministic' };
+}
+
+const DEFAULT_GEMINI_MODEL = 'gemini-flash-lite-latest';
+const ALLOWED_AGENT_IDS = new Set(AGENTS.map((a) => a.id));
+
+function safeParseJsonObject(rawText) {
+  const txt = String(rawText || '').trim();
+  if (!txt) return null;
+  try {
+    const parsed = JSON.parse(txt);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    const m = txt.match(/\{[\s\S]*\}/);
+    if (!m) return null;
+    try {
+      const parsed = JSON.parse(m[0]);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+}
+
+async function planWithGemini({ prompt, targetAgent, game, language, sourceApp, env, fetchImpl }) {
+  const baseline = planDeterministic(prompt, targetAgent);
+  const apiKey = String(env.GEMINI_API_KEY || '').trim();
+  const modelProvider = String(env.MODEL_PROVIDER || 'mock').trim().toLowerCase();
+
+  // Never waste Gemini tokens on blocked security attacks or phishing prompts; Auto-Judge rejects immediately.
+  if (modelProvider !== 'gemini' || !apiKey || SECURITY_ATTACK_RE.test(prompt) || UNSAFE_SPAM_RE.test(prompt)) {
+    return baseline;
+  }
+
+  const primaryModel = String(env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL;
+  const modelsToTry = primaryModel === 'gemini-flash-lite-latest' ? [primaryModel] : [primaryModel, 'gemini-flash-lite-latest'];
+
+  const systemInstruction = [
+    'Eres el Orquestador IA oficial de VANTS GAMES (plataforma de esports: VALORANT, CS2, Fortnite, FC27, Free Fire, LoL, Wild Rift, Warzone, MLBB).',
+    'Responde UNICAMENTE JSON valido con esta estructura exacta:',
+    '{"selectedAgents":["growth"],"summary":"Resumen operativo claro y conciso (max 320 chars)","deliverable":"Texto/copy/plan accionable listo para usar (max 700 chars)","proposedActions":[{"tool":"prepare_report","label":"Titulo corto","argumentsObj":{},"risk":"low"}]}',
+    'Agentes permitidos: scout, tactics, sponsor, community, platform_ops, intel, growth, tournament, creator, support.',
+    'Herramientas permitidas: fetch_player_telemetry, calculate_sponsor_roi, benchmark_competitors, simulate_matchup_plan, prepare_report, draft_announcement, send_tournament_reminder, publish_clip, send_push_notification, publish_discord_alert, send_sponsor_pitch, ban_user.',
+    'Responde en el idioma solicitado (es o en). No inventes credenciales ni URLs falsas.',
+  ].join(' ');
+
+  const userMsg = JSON.stringify({
+    prompt,
+    targetAgent: targetAgent || null,
+    game: game || null,
+    language: language || 'es',
+    sourceApp: sourceApp || 'web',
+  });
+
+  const payload = JSON.stringify({
+    systemInstruction: { parts: [{ text: systemInstruction }] },
+    contents: [{ role: 'user', parts: [{ text: userMsg }] }],
+    generationConfig: {
+      responseMimeType: 'application/json',
+      temperature: 0.35,
+      maxOutputTokens: 700,
+    },
+  });
+
+  for (const model of modelsToTry) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12000);
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const res = await fetchImpl(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload,
+        signal: controller.signal,
+      }).finally(() => clearTimeout(timer));
+
+      if (!res.ok) continue;
+      const data = await res.json().catch(() => null);
+      const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      const parsed = safeParseJsonObject(text);
+      if (!parsed) continue;
+
+      const selectedAgents = Array.isArray(parsed.selectedAgents)
+        ? [...new Set(parsed.selectedAgents.map((x) => String(x || '').trim().toLowerCase()).filter((x) => ALLOWED_AGENT_IDS.has(x)))]
+        : [];
+      if (targetAgent && ALLOWED_AGENT_IDS.has(targetAgent) && !selectedAgents.includes(targetAgent)) {
+        selectedAgents.unshift(targetAgent);
+      }
+
+      const rawActions = Array.isArray(parsed.proposedActions) ? parsed.proposedActions.slice(0, 4) : [];
+      const proposedActions = rawActions
+        .map((a) => {
+          const tool = String(a?.tool || '').trim().toLowerCase();
+          if (!tool) return null;
+          const riskRaw = String(a?.risk || 'low').trim().toLowerCase();
+          const risk = riskRaw === 'high' || riskRaw === 'medium' ? riskRaw : 'low';
+          const args = a?.argumentsObj && typeof a.argumentsObj === 'object' && !Array.isArray(a.argumentsObj) ? a.argumentsObj : {};
+          return {
+            tool,
+            label: String(a?.label || tool).trim().slice(0, 120),
+            argumentsObj: args,
+            risk,
+          };
+        })
+        .filter(Boolean);
+
+      const summary = typeof parsed.summary === 'string' && parsed.summary.trim() ? parsed.summary.trim().slice(0, 500) : baseline.summary;
+      const deliverable = typeof parsed.deliverable === 'string' ? parsed.deliverable.trim().slice(0, 1000) : '';
+
+      return {
+        selectedAgents: selectedAgents.length ? selectedAgents : baseline.selectedAgents,
+        proposedActions: proposedActions.length ? proposedActions : baseline.proposedActions,
+        summary,
+        deliverable,
+        modelUsed: model,
+      };
+    } catch {
+      // Fall through to next model or deterministic fallback
+    }
+  }
+
+  return { ...baseline, modelUsed: 'fallback-deterministic' };
 }
 
 async function sha256Hex(text) {
@@ -670,8 +791,9 @@ function authenticateFixture(req, authMode, appEnv) {
   return { actor };
 }
 
-export function createWorkerHandler(customStore = null) {
+export function createWorkerHandler(customStore = null, customFetch = null) {
   const fallbackMemStore = customStore || createMemoryStore();
+  const fetchImpl = customFetch || ((...a) => fetch(...a));
 
   return {
     async fetch(req, env = {}) {
@@ -680,6 +802,8 @@ export function createWorkerHandler(customStore = null) {
       const dryRun = boolEnv(env.DRY_RUN, true);
       const externalActionsEnabled = boolEnv(env.EXTERNAL_ACTIONS_ENABLED, false);
       const modelProvider = String(env.MODEL_PROVIDER || 'mock').trim().toLowerCase();
+      const geminiModel = String(env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL;
+      const hasGeminiKey = Boolean(String(env.GEMINI_API_KEY || '').trim());
       const approvalMode = String(env.APPROVAL_MODE || env.GATEWAY_APPROVAL_MODE || 'autonomous').trim().toLowerCase() === 'manual' ? 'manual' : 'autonomous';
 
       const incomingTrace = (req.headers.get('x-trace-id') || '').trim();
@@ -721,6 +845,8 @@ export function createWorkerHandler(customStore = null) {
             authMode,
             storeMode: store.mode,
             modelProvider,
+            geminiModel: modelProvider === 'gemini' ? geminiModel : null,
+            hasGeminiKey,
             approvalMode,
             dryRun,
             externalActionsEnabled,
@@ -839,7 +965,17 @@ export function createWorkerHandler(customStore = null) {
 
         const nowIso = new Date().toISOString();
         const missionId = `msn_${crypto.randomUUID()}`;
-        const plan = planDeterministic(prompt, body.targetAgent);
+        const lang = body.language === 'en' ? 'en' : 'es';
+        const game = typeof body.game === 'string' ? body.game.trim().slice(0, 64) : undefined;
+        const plan = await planWithGemini({
+          prompt,
+          targetAgent: body.targetAgent,
+          game,
+          language: lang,
+          sourceApp,
+          env,
+          fetchImpl,
+        });
 
         let pendingApprovals = 0;
         let autoApproved = 0;
@@ -939,14 +1075,14 @@ export function createWorkerHandler(customStore = null) {
               ? 'pending_approval'
               : 'completed';
 
+        const aiHeader = plan.modelUsed && plan.modelUsed !== 'deterministic' ? `[${plan.modelUsed}] ` : '';
+        const aiBody = plan.deliverable ? `${plan.summary}\n\n${plan.deliverable}` : plan.summary;
         const missionSummary =
           approvalMode === 'autonomous'
             ? autoRejected > 0 && autoApproved === 0
               ? `Auto-Judge rechazo la orden (${autoDecisions[0]?.score ?? 0}/100): ${autoDecisions[0]?.explanation || 'bloqueada por politica.'}`
-              : `Auto-Judge aprobo automaticamente ${autoApproved} accion(es) (${plan.selectedAgents.join(', ')}) sin intervencion humana${
-                  autoRejected > 0 ? ` y rechazo ${autoRejected}.` : '.'
-                }`
-            : plan.summary;
+              : `${aiHeader}${aiBody}`.slice(0, 1800)
+            : `${aiHeader}${aiBody}`.slice(0, 1800);
 
         const mission = {
           missionId,
@@ -954,8 +1090,8 @@ export function createWorkerHandler(customStore = null) {
           actorSub: actor.subject,
           sourceApp,
           prompt,
-          game: typeof body.game === 'string' ? body.game.trim().slice(0, 64) : undefined,
-          language: body.language === 'en' ? 'en' : 'es',
+          game,
+          language: lang,
           status: missionStatus,
           summary: missionSummary,
           selectedAgents: plan.selectedAgents,
@@ -974,10 +1110,12 @@ export function createWorkerHandler(customStore = null) {
             missionId,
             status: approvalMode === 'autonomous' ? missionStatus : 'queued',
             approvalMode,
+            modelUsed: plan.modelUsed,
             autoJudged: approvalMode === 'autonomous',
             verdict: approvalMode === 'autonomous' ? (missionStatus === 'rejected' ? 'rejected_auto' : 'approved_auto') : 'pending_human',
             decisions: autoDecisions,
             summary: missionSummary,
+            aiDeliverable: missionStatus === 'rejected' ? '' : plan.deliverable || '',
             traceId,
             statusUrl: `/api/v1/missions/${missionId}`,
           },

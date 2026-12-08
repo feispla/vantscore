@@ -139,7 +139,7 @@ export function renderPreviewConsoleHtml() {
   }
   .item-top { display: flex; justify-content: space-between; gap: 8px; align-items: center; flex-wrap: wrap; }
   .item code { font-family: var(--mono); font-size: 11px; color: var(--muted); }
-  .item p { margin: 6px 0 0; font-size: 12.5px; color: #d1d5db; }
+  .item p { margin: 6px 0 0; font-size: 12.5px; color: #d1d5db; white-space: pre-wrap; }
   .badge {
     font-family: var(--mono); font-size: 10.5px; font-weight: 700; text-transform: uppercase;
     padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border);
@@ -164,6 +164,7 @@ export function renderPreviewConsoleHtml() {
     </div>
     <div class="pills">
       <span class="pill green" id="pill-health">CONECTANDO...</span>
+      <span class="pill blue" id="pill-model">IA: CARGANDO...</span>
       <span class="pill blue" id="pill-mode">AUTO-JUDGE = ON</span>
       <span class="pill amber">DRY_RUN = ON</span>
       <select id="actor-select" style="width:auto;height:32px;padding:4px 10px;font-size:12px" aria-label="Rol de prueba">
@@ -304,6 +305,14 @@ export function renderPreviewConsoleHtml() {
       pill.textContent = 'ONLINE · ' + (rz.storeMode || 'd1');
       pill.className = 'pill green';
       $('pill-mode').textContent = rz.approvalMode === 'manual' ? 'MODO MANUAL' : 'AUTO-JUDGE = ON';
+      const pm = $('pill-model');
+      if (rz.modelProvider === 'gemini' && rz.hasGeminiKey) {
+        pm.textContent = 'GEMINI · ' + (rz.geminiModel || '3.5-flash-lite');
+        pm.className = 'pill green';
+      } else {
+        pm.textContent = 'IA: ' + (rz.modelProvider || 'mock').toUpperCase();
+        pm.className = 'pill blue';
+      }
     } else {
       pill.textContent = 'OFFLINE';
       pill.className = 'pill red';

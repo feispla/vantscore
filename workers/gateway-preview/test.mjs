@@ -219,4 +219,77 @@ const env = {
   assert.equal(dup.status, 409);
 }
 
-console.log('OK: Cloudflare Worker vants-ai-gateway-preview tests passed (all 5 suites)');
+// 6. Live Gemini planner integration + Auto-Judge override guard
+{
+  const fakeGeminiFetch = async () =>
+    new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    selectedAgents: ['tournament', 'community'],
+                    summary: 'Copa VALORANT LATAM lista con check-in 30 min antes.',
+                    deliverable: 'ANUNCIO DISCORD: Inscripciones abiertas para Copa VALORANT VANTS.',
+                    proposedActions: [
+                      { tool: 'publish_discord_alert', label: 'Publicar anuncio Copa VALORANT', argumentsObj: { channel: 'anuncios' }, risk: 'high' },
+                    ],
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+
+  const geminiWorker = createWorkerHandler(null, fakeGeminiFetch);
+  const gEnv = { ...env, MODEL_PROVIDER: 'gemini', GEMINI_API_KEY: 'test-gemini-key', GEMINI_MODEL: 'gemini-3.5-flash-lite' };
+
+  const rz = await (await geminiWorker.fetch(new Request('https://preview.internal/readyz'), gEnv)).json();
+  assert.equal(rz.modelProvider, 'gemini');
+  assert.equal(rz.geminiModel, 'gemini-3.5-flash-lite');
+  assert.equal(rz.hasGeminiKey, true);
+
+  // Owner + valid Gemini plan -> AUTO-APPROVED with real Gemini deliverable
+  const okM = await geminiWorker.fetch(
+    new Request('https://preview.internal/api/v1/missions', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer preview-owner-token',
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'edge-idem-gemini-ok-01',
+      },
+      body: JSON.stringify({ prompt: 'Organiza copa VALORANT LATAM y redacta anuncio', sourceApp: 'web', game: 'valorant' }),
+    }),
+    gEnv,
+  );
+  assert.equal(okM.status, 202);
+  const okBody = await okM.json();
+  assert.equal(okBody.modelUsed, 'gemini-3.5-flash-lite');
+  assert.equal(okBody.verdict, 'approved_auto');
+  assert.match(okBody.aiDeliverable, /Copa VALORANT VANTS/);
+
+  // Player + same Gemini plan proposing publish_discord_alert -> Auto-Judge STILL REJECTS!
+  const badRoleM = await geminiWorker.fetch(
+    new Request('https://preview.internal/api/v1/missions', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer preview-player-token',
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'edge-idem-gemini-role-01',
+      },
+      body: JSON.stringify({ prompt: 'Organiza copa VALORANT LATAM y redacta anuncio', sourceApp: 'web', game: 'valorant' }),
+    }),
+    gEnv,
+  );
+  assert.equal(badRoleM.status, 202);
+  const badRoleBody = await badRoleM.json();
+  assert.equal(badRoleBody.verdict, 'rejected_auto');
+  assert.equal(badRoleBody.status, 'rejected');
+}
+
+console.log('OK: Cloudflare Worker vants-ai-gateway-preview tests passed (all 6 suites)');
