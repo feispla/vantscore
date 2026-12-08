@@ -246,7 +246,7 @@ export function VantsAiChat({
         <header className="h-15 shrink-0 px-4 py-3 border-b border-zinc-800 flex items-center justify-between gap-2 bg-gradient-to-r from-[#16090b] to-transparent">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-9 h-9 rounded-lg bg-zinc-950 border border-red-500/50 p-1.5 flex items-center justify-center shrink-0">
-              <img src="/vants-logo.png" alt="VANTS AI" className="w-full h-full object-contain" />
+              <img src={`${import.meta.env.BASE_URL}vants-logo.png`} alt="VANTS AI" className="w-full h-full object-contain" />
             </div>
             <div className="min-w-0">
               <div className="text-sm font-bold text-zinc-50 truncate">VANTS AI · Central de Agentes</div>

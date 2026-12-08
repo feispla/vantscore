@@ -355,7 +355,7 @@ export function UnityHubView({
 
             <div className="flex flex-wrap items-center gap-2">
               <a
-                href="/assets/aistudio/google-services_4800a044.json"
+                href={`${import.meta.env.BASE_URL}assets/aistudio/google-services_4800a044.json`}
                 download="google-services.json"
                 className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors whitespace-nowrap"
               >
@@ -363,7 +363,7 @@ export function UnityHubView({
                 <span>google-services.json</span>
               </a>
               <a
-                href="/assets/aistudio/GoogleService-Info_eb81ecb8.plist"
+                href={`${import.meta.env.BASE_URL}assets/aistudio/GoogleService-Info_eb81ecb8.plist`}
                 download="GoogleService-Info.plist"
                 className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors whitespace-nowrap"
               >

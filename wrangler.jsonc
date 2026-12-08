@@ -1,5 +1,7 @@
 {
-  // Configuración de despliegue de ai.vants.cc en el worker "vants-ai"
+  // Worker "vants-ai": VANTS AI se sirve en https://vants.cc/ai/ (el Worker vants reenvía
+  // vants.cc/ai/* aquí por Service Binding). Los archivos van en dist/ai/; dist/index.html
+  // solo redirige ai.vants.cc a vants.cc/ai/.
   // (assets-only, igual que el despliegue actual: sin bindings, SPA fallback).
   // Deploy: CLOUDFLARE_API_TOKEN=... npx wrangler deploy
   "name": "vants-ai",
