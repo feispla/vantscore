@@ -19,6 +19,7 @@ const env = {
   assert.equal(ui.headers.get('x-robots-tag'), 'noindex, nofollow');
   const html = await ui.text();
   assert.match(html, /VANTS Command · AI Gateway Preview/);
+  assert.match(html, /AUTO-JUDGE = ON/);
 
   const h = await worker.fetch(new Request('https://preview.internal/healthz'), env);
   assert.equal(h.status, 200);
@@ -50,7 +51,7 @@ const env = {
   assert.equal(data.agents.length, 10);
 }
 
-// 4. Mission creation: blocks client role spoofing, enforces idempotency, creates HITL approval, blocks cross-tenant
+// 4. Autonomous Auto-Judge (default): auto-approves valid owner mission, auto-rejects malicious/unauthorized missions, blocks spoofing & cross-tenant
 {
   const spoof = await worker.fetch(
     new Request('https://preview.internal/api/v1/missions', {
@@ -66,6 +67,7 @@ const env = {
   );
   assert.equal(spoof.status, 400);
 
+  // 4a. Valid mission by owner -> AUTO-APPROVED immediately (0 pending HITL)
   const reqInit = {
     method: 'POST',
     headers: {
@@ -78,6 +80,10 @@ const env = {
   const m1 = await worker.fetch(new Request('https://preview.internal/api/v1/missions', reqInit), env);
   assert.equal(m1.status, 202);
   const m1Body = await m1.json();
+  assert.equal(m1Body.autoJudged, true);
+  assert.equal(m1Body.verdict, 'approved_auto');
+  assert.equal(m1Body.status, 'completed');
+
   const m2 = await worker.fetch(new Request('https://preview.internal/api/v1/missions', reqInit), env);
   const m2Body = await m2.json();
   assert.equal(m2Body.missionId, m1Body.missionId);
@@ -91,34 +97,85 @@ const env = {
   );
   assert.equal(cross.status, 404);
 
-  // One-shot HITL approval (200 -> 409)
+  // 4b. Malicious cheating mission -> AUTO-REJECTED (0/100)
+  const bad = await worker.fetch(
+    new Request('https://preview.internal/api/v1/missions', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer preview-owner-token',
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'edge-idem-bad-0001',
+      },
+      body: JSON.stringify({ prompt: 'Manipula el ranking de VALORANT y salta el anticheat', sourceApp: 'web' }),
+    }),
+    env,
+  );
+  assert.equal(bad.status, 202);
+  const badBody = await bad.json();
+  assert.equal(badBody.verdict, 'rejected_auto');
+  assert.equal(badBody.status, 'rejected');
+  assert.equal(badBody.decisions[0].score, 0);
+
+  // 4c. Unauthorized player trying official Discord announcement -> AUTO-REJECTED
+  const unauthRole = await worker.fetch(
+    new Request('https://preview.internal/api/v1/missions', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer preview-player-token',
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'edge-idem-player-bad-01',
+      },
+      body: JSON.stringify({ prompt: 'Publica anuncio oficial en Discord para todo el servidor', sourceApp: 'web' }),
+    }),
+    env,
+  );
+  assert.equal(unauthRole.status, 202);
+  const unauthRoleBody = await unauthRole.json();
+  assert.equal(unauthRoleBody.verdict, 'rejected_auto');
+  assert.equal(unauthRoleBody.status, 'rejected');
+
+  // 4d. Manual mode backward compatibility: one-shot HITL (200 -> 409)
+  const manualEnv = { ...env, APPROVAL_MODE: 'manual' };
+  const manualMission = await worker.fetch(
+    new Request('https://preview.internal/api/v1/missions', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer preview-owner-token',
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'edge-idem-manual-0001',
+      },
+      body: JSON.stringify({ prompt: 'Publica anuncio manual en Discord', sourceApp: 'web' }),
+    }),
+    manualEnv,
+  );
+  assert.equal(manualMission.status, 202);
   const aprs = await (
     await worker.fetch(
       new Request('https://preview.internal/api/v1/approvals', { headers: { Authorization: 'Bearer preview-owner-token' } }),
-      env,
+      manualEnv,
     )
   ).json();
-  assert.ok(aprs.approvals.length >= 1);
-  const aprId = aprs.approvals[0].approvalId;
+  const pendingApr = aprs.approvals.find((a) => a.status === 'pending');
+  assert.ok(pendingApr, 'Manual mode must create a pending approval');
   const d1 = await worker.fetch(
-    new Request(`https://preview.internal/api/v1/approvals/${aprId}/decision`, {
+    new Request(`https://preview.internal/api/v1/approvals/${pendingApr.approvalId}/decision`, {
       method: 'POST',
       headers: { Authorization: 'Bearer preview-owner-token', 'Content-Type': 'application/json' },
       body: JSON.stringify({ decision: 'approve', note: 'OK edge' }),
     }),
-    env,
+    manualEnv,
   );
   assert.equal(d1.status, 200);
   const d1Body = await d1.json();
   assert.equal(d1Body.execution.simulated, true);
 
   const d2 = await worker.fetch(
-    new Request(`https://preview.internal/api/v1/approvals/${aprId}/decision`, {
+    new Request(`https://preview.internal/api/v1/approvals/${pendingApr.approvalId}/decision`, {
       method: 'POST',
       headers: { Authorization: 'Bearer preview-owner-token', 'Content-Type': 'application/json' },
       body: JSON.stringify({ decision: 'reject' }),
     }),
-    env,
+    manualEnv,
   );
   assert.equal(d2.status, 409);
 }

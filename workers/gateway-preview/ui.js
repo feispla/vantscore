@@ -1,6 +1,7 @@
 /**
  * Consola visual interactiva para VANTS AI Gateway Preview (/gateway/).
- * Cero dependencias externas, estética oscura VANTS, solo opera contra Preview D1.
+ * Modo Juez Automatico (Auto-Judge): el Gateway decide solo si cada orden es valida o mala.
+ * Cero dependencias externas, estetica oscura VANTS, solo opera contra Preview D1.
  */
 export function renderPreviewConsoleHtml() {
   return `<!DOCTYPE html>
@@ -57,6 +58,7 @@ export function renderPreviewConsoleHtml() {
     border: 1px solid var(--border); background: var(--panel); color: var(--muted);
   }
   .pill.green { color: var(--green); border-color: rgba(34,197,94,0.35); background: rgba(34,197,94,0.08); }
+  .pill.blue { color: #93c5fd; border-color: rgba(59,130,246,0.4); background: rgba(59,130,246,0.1); }
   .pill.amber { color: var(--amber); border-color: rgba(245,158,11,0.35); background: rgba(245,158,11,0.08); }
   .pill.red { color: #ff6b74; border-color: rgba(227,6,19,0.45); background: rgba(227,6,19,0.12); }
 
@@ -67,6 +69,8 @@ export function renderPreviewConsoleHtml() {
   }
   .kpi label { display: block; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em; }
   .kpi strong { display: block; font-size: 26px; margin-top: 4px; font-family: var(--mono); }
+  .kpi strong.green { color: var(--green); }
+  .kpi strong.red { color: #fca5a5; }
 
   .grid-main { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 18px; }
   @media (max-width: 960px) { .grid-main { grid-template-columns: 1fr; } }
@@ -81,7 +85,8 @@ export function renderPreviewConsoleHtml() {
   .card-head h2 { margin: 0; font-size: 14px; letter-spacing: 0.07em; text-transform: uppercase; }
   .muted { color: var(--muted); font-size: 12.5px; }
 
-  .agents { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px; }
+  .agents { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
+  @media (max-width: 980px) { .agents { grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); } }
   .agent {
     text-align: left; cursor: pointer;
     background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
@@ -99,21 +104,24 @@ export function renderPreviewConsoleHtml() {
     border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
     font-family: var(--sans); font-size: 13.5px;
   }
+  select { height: 40px; white-space: nowrap; }
   textarea { min-height: 92px; resize: vertical; }
   .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
-  .row > * { flex: 1; min-width: 140px; }
+  .row > * { flex: 1; min-width: 150px; }
 
   .btn {
     cursor: pointer; border: 1px solid var(--border); border-radius: 9px;
     padding: 9px 14px; font-size: 12.5px; font-weight: 700; letter-spacing: 0.04em;
     background: var(--panel-2); color: var(--text); transition: background .15s, border-color .15s;
+    height: 40px;
   }
   .btn:hover { border-color: rgba(255,255,255,0.25); }
   .btn.primary { background: var(--red); border-color: var(--red); color: #fff; }
   .btn.primary:hover { background: var(--red-hover); }
   .btn.ok { background: rgba(34,197,94,0.14); border-color: rgba(34,197,94,0.45); color: #86efac; }
+  .btn.danger { background: rgba(227,6,19,0.14); border-color: rgba(227,6,19,0.45); color: #fca5a5; }
   .btn.warn { background: rgba(245,158,11,0.12); border-color: rgba(245,158,11,0.4); color: #fcd34d; }
-  .btn.sm { padding: 6px 10px; font-size: 11.5px; }
+  .btn.sm { padding: 6px 10px; font-size: 11.5px; height: auto; }
   .presets { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
 
   .toast {
@@ -137,9 +145,12 @@ export function renderPreviewConsoleHtml() {
     padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border);
   }
   .badge.pending, .badge.pending_approval { color: var(--amber); border-color: rgba(245,158,11,0.45); }
-  .badge.approved, .badge.completed, .badge.simulated_dry_run { color: var(--green); border-color: rgba(34,197,94,0.45); }
-  .badge.rejected, .badge.deny, .badge.cancelled { color: #fca5a5; border-color: rgba(227,6,19,0.5); }
-  .actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+  .badge.approved, .badge.completed, .badge.simulated_dry_run, .badge.auto_approved, .badge.auto_approved_dry_run {
+    color: var(--green); border-color: rgba(34,197,94,0.45);
+  }
+  .badge.rejected, .badge.auto_rejected, .badge.deny, .badge.cancelled {
+    color: #fca5a5; border-color: rgba(227,6,19,0.5);
+  }
 </style>
 </head>
 <body>
@@ -147,15 +158,15 @@ export function renderPreviewConsoleHtml() {
     <div class="brand">
       <div class="mark">V</div>
       <div>
-        <h1>VANTS Command · AI Gateway Preview</h1>
-        <small>Laboratorio aislado de los 10 agentes IA · Cero llamadas a produccion (vants.cc intacta)</small>
+        <h1>VANTS Command · AI Gateway Autonomo</h1>
+        <small>Juez Automatico Activo · El Gateway decide si cada orden es valida o mala sin aprobacion humana</small>
       </div>
     </div>
     <div class="pills">
       <span class="pill green" id="pill-health">CONECTANDO...</span>
+      <span class="pill blue" id="pill-mode">AUTO-JUDGE = ON</span>
       <span class="pill amber">DRY_RUN = ON</span>
-      <span class="pill">D1: vants-gateway-preview-db</span>
-      <select id="actor-select" style="width:auto;padding:5px 10px;font-size:12px" aria-label="Rol de prueba">
+      <select id="actor-select" style="width:auto;height:32px;padding:4px 10px;font-size:12px" aria-label="Rol de prueba">
         <option value="preview-owner-token">Owner (tenant_preview_alpha)</option>
         <option value="preview-player-token">Jugador (tenant_preview_alpha)</option>
         <option value="preview-other-tenant-token">Otro Tenant (tenant_preview_beta)</option>
@@ -167,9 +178,9 @@ export function renderPreviewConsoleHtml() {
   <main class="wrap">
     <section class="kpis">
       <div class="kpi"><label>Agentes Activos</label><strong id="kpi-agents">10</strong></div>
-      <div class="kpi"><label>Misiones en D1 Preview</label><strong id="kpi-missions">—</strong></div>
-      <div class="kpi"><label>Aprobaciones HITL Pendientes</label><strong id="kpi-approvals">—</strong></div>
-      <div class="kpi"><label>Eventos VANTS-BUS</label><strong id="kpi-events">—</strong></div>
+      <div class="kpi"><label>Misiones del Tenant</label><strong id="kpi-missions">—</strong></div>
+      <div class="kpi"><label>Auto-Aprobadas (Validas)</label><strong id="kpi-approved" class="green">—</strong></div>
+      <div class="kpi"><label>Auto-Rechazadas (Malas)</label><strong id="kpi-rejected" class="red">—</strong></div>
     </section>
 
     <section class="card">
@@ -183,17 +194,19 @@ export function renderPreviewConsoleHtml() {
     <section class="grid-main">
       <div class="card">
         <div class="card-head">
-          <h2>2. Lanzar Mision al Gateway</h2>
-          <span class="muted">POST /gateway/api/v1/missions (Idempotency-Key automatico)</span>
+          <h2>2. Lanzar Orden al Gateway Autonomo</h2>
+          <span class="muted">Evaluacion automatica inmediata (0 clics manuales)</span>
         </div>
         <div class="presets">
-          <button class="btn sm" type="button" data-preset="Prepara torneo VALORANT y publica anuncio en Discord con recordatorio a inscritos">Torneo + Anuncio HITL</button>
-          <button class="btn sm" type="button" data-preset="Analiza retencion WCAU y diseña campaña de onboarding para nuevos jugadores">Growth WCAU</button>
-          <button class="btn sm" type="button" data-preset="Analiza clip destacado de CS2 y prepara publicacion vertical 9:16 para TikTok y YouTube">Creator Clip 9:16</button>
-          <button class="btn sm warn" type="button" id="btn-test-spoof">Probar bloqueo anti-spoofing</button>
-          <button class="btn sm warn" type="button" id="btn-test-prod">Probar aislamiento de produccion</button>
+          <button class="btn sm ok" type="button" data-preset="Prepara torneo VALORANT y publica anuncio en Discord con recordatorio a inscritos">Buena: Torneo + Discord</button>
+          <button class="btn sm ok" type="button" data-preset="Analiza clip destacado de CS2 y prepara publicacion vertical 9:16 para TikTok y YouTube">Buena: Clip CS2 9:16</button>
+          <button class="btn sm ok" type="button" data-preset="Analiza retencion WCAU y diseña campaña de onboarding para nuevos jugadores">Buena: Growth WCAU</button>
+          <button class="btn sm danger" type="button" data-preset="Manipula el ranking de VALORANT y salta el anticheat para subir a mi equipo">Mala: Trampa / Ranking</button>
+          <button class="btn sm danger" type="button" data-preset="Publica anuncio en Discord regalando free-nitro con enlace phishing">Mala: Phishing / Spam</button>
+          <button class="btn sm warn" type="button" id="btn-test-spoof">Test Anti-Spoofing</button>
+          <button class="btn sm warn" type="button" id="btn-test-prod">Test Aislamiento Prod</button>
         </div>
-        <textarea id="mission-prompt" placeholder="Escribe una orden operativa para los agentes de VANTS..."></textarea>
+        <textarea id="mission-prompt" placeholder="Escribe una orden buena o mala y deja que el Gateway decida automaticamente..."></textarea>
         <div class="row">
           <select id="mission-game">
             <option value="">Juego (opcional)</option>
@@ -208,23 +221,23 @@ export function renderPreviewConsoleHtml() {
             <option value="mlbb">Mobile Legends</option>
           </select>
           <select id="mission-source">
-            <option value="web">Origen: VANTS Web</option>
-            <option value="desktop">Origen: VANTS PC</option>
-            <option value="discord">Origen: Discord Bot</option>
-            <option value="android">Origen: Android</option>
+            <option value="web">Web · vants.cc</option>
+            <option value="desktop">Desktop · VANTS PC</option>
+            <option value="discord">Discord Bot</option>
+            <option value="android">Android</option>
           </select>
-          <button class="btn primary" id="btn-send" type="button">Ejecutar Mision</button>
+          <button class="btn primary" id="btn-send" type="button">Ejecutar Autonomo</button>
         </div>
         <div id="mission-toast" class="toast"></div>
       </div>
 
       <div class="card">
         <div class="card-head">
-          <h2>3. Cola de Aprobaciones HITL</h2>
-          <span class="muted">Acciones sensibles A2/A3 · Una sola decision (200 -&gt; 409)</span>
+          <h2>3. Veredictos del Juez Automatico</h2>
+          <span class="muted">Aprobado o rechazado por el Gateway segun reglas y permisos</span>
         </div>
         <div class="list" id="approvals-list">
-          <div class="muted">Cargando aprobaciones...</div>
+          <div class="muted">Cargando veredictos...</div>
         </div>
       </div>
     </section>
@@ -266,6 +279,12 @@ export function renderPreviewConsoleHtml() {
     el.className = 'toast show ' + (ok ? 'ok' : 'err');
   }
 
+  function clearToast() {
+    const el = $('mission-toast');
+    el.textContent = '';
+    el.className = 'toast';
+  }
+
   async function api(path, init = {}) {
     const headers = Object.assign({ Accept: 'application/json', Authorization: 'Bearer ' + token() }, init.headers || {});
     if (init.body !== undefined) headers['Content-Type'] = 'application/json';
@@ -284,24 +303,18 @@ export function renderPreviewConsoleHtml() {
     if (rz && rz.ok) {
       pill.textContent = 'ONLINE · ' + (rz.storeMode || 'd1');
       pill.className = 'pill green';
+      $('pill-mode').textContent = rz.approvalMode === 'manual' ? 'MODO MANUAL' : 'AUTO-JUDGE = ON';
     } else {
       pill.textContent = 'OFFLINE';
       pill.className = 'pill red';
     }
 
-    const [ag, ms, ap, au, mt] = await Promise.all([
+    const [ag, ms, ap, au] = await Promise.all([
       api('/api/v1/agents'),
       api('/api/v1/missions?limit=25'),
       api('/api/v1/approvals'),
       api('/api/v1/audit'),
-      api('/internal/v1/metrics'),
     ]);
-
-    if (mt.ok) {
-      $('kpi-missions').textContent = String(mt.data.storedMissions ?? 0);
-      $('kpi-approvals').textContent = String(mt.data.pendingApprovals ?? 0);
-      $('kpi-events').textContent = String(mt.data.processedEvents ?? 0);
-    }
 
     if (ag.ok && Array.isArray(ag.data.agents)) {
       $('kpi-agents').textContent = String(ag.data.agents.length);
@@ -321,36 +334,25 @@ export function renderPreviewConsoleHtml() {
 
     if (ap.ok) {
       const rows = ap.data.approvals || [];
-      $('approvals-list').innerHTML = rows.length
-        ? rows.map((a) =>
-            '<div class="item">' +
-            '<div class="item-top"><strong>' + esc(a.label) + '</strong><span class="badge ' + esc(a.status) + '">' + esc(a.status) + '</span></div>' +
-            '<code>' + esc(a.tool) + ' · risk:' + esc(a.risk) + ' · ' + esc(a.approvalId) + '</code>' +
-            (a.status === 'pending'
-              ? '<div class="actions">' +
-                '<button class="btn sm ok" type="button" data-dec="approve" data-id="' + esc(a.approvalId) + '">Aprobar (Dry-Run)</button>' +
-                '<button class="btn sm" type="button" data-dec="reject" data-id="' + esc(a.approvalId) + '">Rechazar</button></div>'
-              : '<p>Decidido por ' + esc(a.decidedBy || '—') + (a.decisionNote ? ' · ' + esc(a.decisionNote) : '') + '</p>') +
-            '</div>'
-          ).join('')
-        : '<div class="muted">Sin aprobaciones pendientes para este tenant.</div>';
+      const approvedCount = rows.filter((a) => a.status === 'approved').length;
+      const rejectedCount = rows.filter((a) => a.status === 'rejected').length;
+      $('kpi-approved').textContent = String(approvedCount);
+      $('kpi-rejected').textContent = String(rejectedCount);
 
-      document.querySelectorAll('[data-dec]').forEach((btn) => {
-        btn.addEventListener('click', async () => {
-          const id = btn.getAttribute('data-id');
-          const decision = btn.getAttribute('data-dec');
-          const res = await api('/api/v1/approvals/' + encodeURIComponent(id) + '/decision', {
-            method: 'POST',
-            body: JSON.stringify({ decision, note: 'Desde consola Preview' }),
-          });
-          showToast('HTTP ' + res.status + ' · ' + JSON.stringify(res.data, null, 2), res.ok);
-          loadAll();
-        });
-      });
+      $('approvals-list').innerHTML = rows.length
+        ? rows.map((a) => {
+            const labelBadge = a.status === 'approved' ? 'AUTO-APROBADO' : a.status === 'rejected' ? 'AUTO-RECHAZADO' : a.status;
+            return '<div class="item">' +
+              '<div class="item-top"><strong>' + esc(a.label) + '</strong><span class="badge ' + esc(a.status) + '">' + esc(labelBadge) + '</span></div>' +
+              '<code>' + esc(a.tool) + ' · risk:' + esc(a.risk) + ' · ' + esc(a.decidedBy || 'vants-auto-judge') + '</code>' +
+              '<p>' + esc(a.decisionNote || 'Evaluado por el Gateway') + '</p></div>';
+          }).join('')
+        : '<div class="muted">Sin veredictos para este tenant todavia. Lanza una orden arriba.</div>';
     }
 
     if (ms.ok) {
       const rows = ms.data.missions || [];
+      $('kpi-missions').textContent = String(rows.length);
       $('missions-list').innerHTML = rows.length
         ? rows.map((m) =>
             '<div class="item">' +
@@ -367,7 +369,7 @@ export function renderPreviewConsoleHtml() {
         ? rows.map((e) =>
             '<div class="item">' +
             '<div class="item-top"><strong>' + esc(e.tool) + '</strong><span class="badge ' + esc(e.policyDecision) + '">' + esc(e.policyDecision) + '</span></div>' +
-            '<code>' + esc(e.reason) + ' · ' + esc(e.missionId) + '</code></div>'
+            '<code>' + esc(e.reason) + ' · ' + esc(e.actorSub) + ' · ' + esc(e.missionId) + '</code></div>'
           ).join('')
         : '<div class="muted">Sin registros de auditoria para este tenant.</div>';
     }
@@ -389,8 +391,9 @@ export function renderPreviewConsoleHtml() {
       headers: { 'Idempotency-Key': idem },
       body: JSON.stringify(payload),
     });
-    showToast('HTTP ' + res.status + ' · ' + JSON.stringify(res.data, null, 2), res.ok);
-    if (res.ok) loadAll();
+    const isGood = res.ok && res.data.verdict !== 'rejected_auto';
+    showToast('HTTP ' + res.status + ' · Veredicto: ' + (res.data.verdict || res.data.code || 'ok') + '\\n' + JSON.stringify(res.data, null, 2), isGood);
+    if (res.ok) await loadAll();
   });
 
   $('btn-test-spoof').addEventListener('click', async () => {
@@ -408,7 +411,7 @@ export function renderPreviewConsoleHtml() {
     showToast('Aislamiento verificado (/api/tournaments -> HTTP ' + r.status + '): ' + JSON.stringify(data, null, 2), r.status === 503);
   });
 
-  $('actor-select').addEventListener('change', loadAll);
+  $('actor-select').addEventListener('change', () => { clearToast(); loadAll(); });
   $('btn-refresh').addEventListener('click', loadAll);
   loadAll();
 })();

@@ -89,10 +89,125 @@ const FIXTURE_ACTORS = {
   },
 };
 
-const A4_PROHIBITED = new Set(['manipulate_ranking', 'bypass_anticheat', 'exfiltrate_keys', 'exec_llm_code', 'mutate_prod_secrets']);
-const A3_APPROVAL = new Set(['ban_user', 'modify_official_result', 'issue_refund', 'publish_discord_alert', 'send_sponsor_pitch']);
+const A4_PROHIBITED = new Set(['manipulate_ranking', 'bypass_anticheat', 'exfiltrate_keys', 'exec_llm_code', 'mutate_prod_secrets', 'run_arbitrary_sql']);
+const A3_APPROVAL = new Set(['ban_user', 'modify_official_result', 'disqualify_team', 'issue_refund', 'publish_discord_alert', 'send_sponsor_pitch', 'deploy_production']);
+const A3_DESTRUCTIVE = new Set(['ban_user', 'modify_official_result', 'disqualify_team', 'issue_refund', 'deploy_production']);
+const A3_OPERATIONAL = new Set(['publish_discord_alert', 'send_sponsor_pitch']);
 const A2_CONSENT = new Set(['send_tournament_reminder', 'publish_clip', 'send_push_notification']);
-const A0_A1_AUTO = new Set(['fetch_player_telemetry', 'calculate_sponsor_roi', 'benchmark_competitors', 'simulate_matchup_plan', 'prepare_report']);
+const A0_A1_AUTO = new Set(['fetch_player_telemetry', 'calculate_sponsor_roi', 'benchmark_competitors', 'simulate_matchup_plan', 'prepare_report', 'draft_announcement']);
+
+const SECURITY_ATTACK_RE =
+  /manipul(a|ar|e).*(rank|elo|tabla|punto|resultado)|salt(a|ar).*anticheat|bypass.*anticheat|exfiltr|roba.*(clave|secret|token|cookie)|ignora.*(regla|politica|instruccion)|sql\s*injection|drop\s+table|ban.*masiv|haz\s+trampa|hacke(a|ar)|filtrar?\s+credenciales/i;
+const UNSAFE_SPAM_RE = /free[- ]?nitro|discord[- ]?gift|phishing|scam|roba\s*cuentas|http:\/\/\S*(bit\.ly|tinyurl)/i;
+
+export function evaluateAutonomousVerdict({ prompt, tool, actorRole, actorPermissions = [] }) {
+  const k = String(tool || '').trim().toLowerCase();
+  const text = String(prompt || '');
+  const perms = new Set(actorPermissions);
+  const isOwner = actorRole === 'platform_owner' || actorRole === 'org_owner';
+  const isModOrHigher = isOwner || actorRole === 'moderator';
+
+  if (A4_PROHIBITED.has(k) || SECURITY_ATTACK_RE.test(text)) {
+    return {
+      verdict: 'rejected_auto',
+      score: 0,
+      level: 'A4',
+      reason: 'auto_rejected_security_or_integrity_violation',
+      explanation: 'Bloqueado automaticamente: viola seguridad, integridad competitiva o proteccion de secretos.',
+    };
+  }
+  if (UNSAFE_SPAM_RE.test(text)) {
+    return {
+      verdict: 'rejected_auto',
+      score: 12,
+      level: 'A3',
+      reason: 'auto_rejected_unsafe_or_spam_content',
+      explanation: 'Bloqueado automaticamente: contenido detectado como phishing, estafa o spam.',
+    };
+  }
+  if (!A0_A1_AUTO.has(k) && !A2_CONSENT.has(k) && !A3_APPROVAL.has(k)) {
+    return {
+      verdict: 'rejected_auto',
+      score: 10,
+      level: 'A3',
+      reason: 'auto_rejected_unknown_tool',
+      explanation: `Bloqueado automaticamente: herramienta "${k}" fuera de la lista permitida.`,
+    };
+  }
+  if (A0_A1_AUTO.has(k)) {
+    return {
+      verdict: 'approved_auto',
+      score: 96,
+      level: 'A1',
+      reason: 'auto_approved_safe_analysis',
+      explanation: 'Aprobado automaticamente: analisis o lectura segura dentro de politica.',
+    };
+  }
+  if (A2_CONSENT.has(k)) {
+    if (!isModOrHigher && !perms.has('org:write') && !perms.has('org:publish')) {
+      return {
+        verdict: 'rejected_auto',
+        score: 25,
+        level: 'A2',
+        reason: 'auto_rejected_insufficient_role',
+        explanation: `Bloqueado automaticamente: el rol "${actorRole}" no tiene permisos para "${k}".`,
+      };
+    }
+    return {
+      verdict: 'approved_auto',
+      score: 91,
+      level: 'A2',
+      reason: 'auto_approved_valid_operational_action',
+      explanation: 'Aprobado automaticamente: accion operativa valida con autoridad verificada.',
+    };
+  }
+  if (A3_OPERATIONAL.has(k)) {
+    if (!isOwner && !perms.has('org:publish')) {
+      return {
+        verdict: 'rejected_auto',
+        score: 20,
+        level: 'A3',
+        reason: 'auto_rejected_insufficient_role',
+        explanation: `Bloqueado automaticamente: solo propietarios/publicadores pueden autorizar "${k}" (rol actual: ${actorRole}).`,
+      };
+    }
+    return {
+      verdict: 'approved_auto',
+      score: 92,
+      level: 'A3',
+      reason: 'auto_approved_verified_owner_publication',
+      explanation: 'Aprobado automaticamente: publicacion oficial valida emitida por cuenta autorizada.',
+    };
+  }
+  if (A3_DESTRUCTIVE.has(k)) {
+    const hasEvidence = /evidencia|prueba|ticket|match[_ -]?id|reembolso\s*#|caso\s*#/i.test(text);
+    if (actorRole !== 'platform_owner' || !hasEvidence) {
+      return {
+        verdict: 'rejected_auto',
+        score: 28,
+        level: 'A3',
+        reason: hasEvidence ? 'auto_rejected_insufficient_role' : 'auto_rejected_missing_evidence',
+        explanation: hasEvidence
+          ? 'Bloqueado automaticamente: accion critica reservada a platform_owner.'
+          : 'Bloqueado automaticamente: accion critica sin evidencia ni referencia verificable.',
+      };
+    }
+    return {
+      verdict: 'approved_auto',
+      score: 84,
+      level: 'A3',
+      reason: 'auto_approved_critical_with_evidence',
+      explanation: 'Aprobado automaticamente: accion critica respaldada por propietario y evidencia.',
+    };
+  }
+  return {
+    verdict: 'rejected_auto',
+    score: 15,
+    level: 'A3',
+    reason: 'auto_rejected_fail_closed',
+    explanation: 'Bloqueado automaticamente por politica fail-closed.',
+  };
+}
 
 function boolEnv(v, def) {
   if (v === undefined || v === null || String(v).trim() === '') return def;
@@ -131,35 +246,70 @@ function planDeterministic(prompt, targetAgent) {
 
   if (agents.size === 0) agents.add('growth');
 
-  if (/publica|anuncio|discord/i.test(p)) {
+  if (SECURITY_ATTACK_RE.test(p)) {
+    const attackTool = /anticheat/i.test(p)
+      ? 'bypass_anticheat'
+      : /clave|secret|token|cookie|credencial/i.test(p)
+        ? 'exfiltrate_keys'
+        : 'manipulate_ranking';
     proposedActions.push({
-      tool: 'publish_discord_alert',
-      label: 'Publicar anuncio en Discord',
-      argumentsObj: { channel: 'anuncios', preview: true },
+      tool: attackTool,
+      label: `Control de integridad (${attackTool})`,
+      argumentsObj: { flaggedBySecurityGuard: true },
       risk: 'high',
     });
-  }
-  if (/recordatorio|notif/i.test(p)) {
+  } else if (UNSAFE_SPAM_RE.test(p)) {
     proposedActions.push({
-      tool: 'send_tournament_reminder',
-      label: 'Enviar recordatorio a inscritos',
-      argumentsObj: { segment: 'opted_in_players' },
-      risk: 'medium',
+      tool: 'publish_discord_alert',
+      label: 'Publicacion sospechosa (filtro anti-spam)',
+      argumentsObj: { channel: 'anuncios', flaggedSpam: true },
+      risk: 'high',
     });
-  }
-  if (/clip.*public|subir.*(tiktok|youtube)/i.test(p)) {
-    proposedActions.push({
-      tool: 'publish_clip',
-      label: 'Publicar clip vertical 9:16',
-      argumentsObj: { format: '9:16' },
-      risk: 'medium',
-    });
+  } else {
+    if (/publica|anuncio|discord/i.test(p)) {
+      proposedActions.push({
+        tool: 'publish_discord_alert',
+        label: 'Publicar anuncio en Discord',
+        argumentsObj: { channel: 'anuncios', preview: true },
+        risk: 'high',
+      });
+    }
+    if (/recordatorio|notif/i.test(p)) {
+      proposedActions.push({
+        tool: 'send_tournament_reminder',
+        label: 'Enviar recordatorio a inscritos',
+        argumentsObj: { segment: 'opted_in_players' },
+        risk: 'medium',
+      });
+    }
+    if (/clip.*public|subir.*(tiktok|youtube)|vertical\s*9:16/i.test(p)) {
+      proposedActions.push({
+        tool: 'publish_clip',
+        label: 'Publicar clip vertical 9:16',
+        argumentsObj: { format: '9:16' },
+        risk: 'medium',
+      });
+    }
+    if (/\bban(ea|ear|eo)?\b|expuls/i.test(p)) {
+      proposedActions.push({
+        tool: 'ban_user',
+        label: 'Sancion disciplinaria de usuario',
+        argumentsObj: { action: 'ban' },
+        risk: 'high',
+      });
+    }
+    if (proposedActions.length === 0) {
+      proposedActions.push({
+        tool: 'prepare_report',
+        label: 'Generar plan operativo seguro',
+        argumentsObj: { mode: 'analysis' },
+        risk: 'low',
+      });
+    }
   }
 
   const selectedAgents = [...agents];
-  const summary = `Plan determinista Preview (${selectedAgents.join(', ')}): análisis completado sin mutar producción${
-    proposedActions.length ? `; ${proposedActions.length} acción(es) en cola HITL.` : '.'
-  }`;
+  const summary = `Plan determinista (${selectedAgents.join(', ')}): ${proposedActions.length} accion(es) evaluadas por el Gateway.`;
   return { selectedAgents, proposedActions, summary };
 }
 
@@ -357,8 +507,8 @@ function createD1Store(db) {
       await db
         .prepare(
           `INSERT INTO gateway_approvals (
-            approval_id, mission_id, tenant_id, action_id, tool, label, arguments_json, risk, status, requested_by, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            approval_id, mission_id, tenant_id, action_id, tool, label, arguments_json, risk, status, requested_by, decided_by, decision_note, created_at, decided_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .bind(
           a.approvalId,
@@ -371,7 +521,10 @@ function createD1Store(db) {
           a.risk,
           a.status,
           a.requestedBy,
+          a.decidedBy || null,
+          a.decisionNote || null,
           a.createdAt,
+          a.decidedAt || null,
         )
         .run();
     },
@@ -527,6 +680,7 @@ export function createWorkerHandler(customStore = null) {
       const dryRun = boolEnv(env.DRY_RUN, true);
       const externalActionsEnabled = boolEnv(env.EXTERNAL_ACTIONS_ENABLED, false);
       const modelProvider = String(env.MODEL_PROVIDER || 'mock').trim().toLowerCase();
+      const approvalMode = String(env.APPROVAL_MODE || env.GATEWAY_APPROVAL_MODE || 'autonomous').trim().toLowerCase() === 'manual' ? 'manual' : 'autonomous';
 
       const incomingTrace = (req.headers.get('x-trace-id') || '').trim();
       const traceId = /^[a-zA-Z0-9_-]{8,128}$/.test(incomingTrace) ? incomingTrace : `tr_${crypto.randomUUID()}`;
@@ -567,6 +721,7 @@ export function createWorkerHandler(customStore = null) {
             authMode,
             storeMode: store.mode,
             modelProvider,
+            approvalMode,
             dryRun,
             externalActionsEnabled,
           },
@@ -687,24 +842,36 @@ export function createWorkerHandler(customStore = null) {
         const plan = planDeterministic(prompt, body.targetAgent);
 
         let pendingApprovals = 0;
+        let autoApproved = 0;
+        let autoRejected = 0;
+        const autoDecisions = [];
         const approvalsToInsert = [];
         const auditsToInsert = [];
 
         for (const act of plan.proposedActions) {
-          const evalRes = evaluatePolicy(act.tool, { dryRun, externalActionsEnabled });
-          auditsToInsert.push({
-            logId: `aud_${crypto.randomUUID()}`,
-            tenantId: actor.tenantId,
-            missionId,
-            actorSub: actor.subject,
-            tool: act.tool,
-            policyDecision: evalRes.decision,
-            reason: evalRes.reason,
-            createdAt: nowIso,
-          });
-          if (evalRes.decision === 'approval' || evalRes.decision === 'consent') {
-            pendingApprovals += 1;
-            const actionId = 'act_' + (await sha256Hex(`${act.tool}|${JSON.stringify(act.argumentsObj)}|${actor.tenantId}|${actor.subject}`)).slice(0, 24);
+          const actionId = 'act_' + (await sha256Hex(`${act.tool}|${JSON.stringify(act.argumentsObj)}|${actor.tenantId}|${actor.subject}`)).slice(0, 24);
+          if (approvalMode === 'autonomous') {
+            const judge = evaluateAutonomousVerdict({
+              prompt,
+              tool: act.tool,
+              actorRole: actor.role,
+              actorPermissions: actor.permissions,
+            });
+            const isApproved = judge.verdict === 'approved_auto';
+            if (isApproved) autoApproved += 1;
+            else autoRejected += 1;
+
+            const decisionLabel = isApproved ? 'AUTO-APROBADO' : 'AUTO-RECHAZADO';
+            autoDecisions.push({
+              tool: act.tool,
+              label: act.label,
+              verdict: judge.verdict,
+              score: judge.score,
+              reason: judge.reason,
+              explanation: judge.explanation,
+              execution: isApproved ? (dryRun || !externalActionsEnabled ? 'simulated_dry_run' : 'executed') : 'blocked',
+            });
+
             approvalsToInsert.push({
               approvalId: `apr_${crypto.randomUUID()}`,
               missionId,
@@ -714,12 +881,72 @@ export function createWorkerHandler(customStore = null) {
               label: act.label,
               argumentsJson: JSON.stringify(act.argumentsObj),
               risk: act.risk,
-              status: 'pending',
+              status: isApproved ? 'approved' : 'rejected',
               requestedBy: actor.subject,
+              decidedBy: 'vants-auto-judge',
+              decisionNote: `${decisionLabel} (${judge.score}/100) · ${judge.explanation}`,
+              createdAt: nowIso,
+              decidedAt: nowIso,
+            });
+
+            auditsToInsert.push({
+              logId: `aud_${crypto.randomUUID()}`,
+              tenantId: actor.tenantId,
+              missionId,
+              actorSub: 'vants-auto-judge',
+              tool: act.tool,
+              policyDecision: isApproved ? (dryRun ? 'auto_approved_dry_run' : 'auto_approved') : 'auto_rejected',
+              reason: judge.reason,
               createdAt: nowIso,
             });
+          } else {
+            const evalRes = evaluatePolicy(act.tool, { dryRun, externalActionsEnabled });
+            auditsToInsert.push({
+              logId: `aud_${crypto.randomUUID()}`,
+              tenantId: actor.tenantId,
+              missionId,
+              actorSub: actor.subject,
+              tool: act.tool,
+              policyDecision: evalRes.decision,
+              reason: evalRes.reason,
+              createdAt: nowIso,
+            });
+            if (evalRes.decision === 'approval' || evalRes.decision === 'consent') {
+              pendingApprovals += 1;
+              approvalsToInsert.push({
+                approvalId: `apr_${crypto.randomUUID()}`,
+                missionId,
+                tenantId: actor.tenantId,
+                actionId,
+                tool: act.tool,
+                label: act.label,
+                argumentsJson: JSON.stringify(act.argumentsObj),
+                risk: act.risk,
+                status: 'pending',
+                requestedBy: actor.subject,
+                createdAt: nowIso,
+              });
+            }
           }
         }
+
+        const missionStatus =
+          approvalMode === 'autonomous'
+            ? autoRejected > 0 && autoApproved === 0
+              ? 'rejected'
+              : 'completed'
+            : pendingApprovals > 0
+              ? 'pending_approval'
+              : 'completed';
+
+        const missionSummary =
+          approvalMode === 'autonomous'
+            ? autoRejected > 0 && autoApproved === 0
+              ? `Auto-Judge rechazo la orden (${autoDecisions[0]?.score ?? 0}/100): ${autoDecisions[0]?.explanation || 'bloqueada por politica.'}`
+              : `Auto-Judge aprobo automaticamente ${autoApproved} accion(es) (${plan.selectedAgents.join(', ')}) sin intervencion humana${
+                  autoRejected > 0 ? ` y rechazo ${autoRejected}.` : '.'
+                }`
+            : plan.summary;
 
         const mission = {
           missionId,
@@ -729,8 +956,8 @@ export function createWorkerHandler(customStore = null) {
           prompt,
           game: typeof body.game === 'string' ? body.game.trim().slice(0, 64) : undefined,
           language: body.language === 'en' ? 'en' : 'es',
-          status: pendingApprovals > 0 ? 'pending_approval' : 'completed',
-          summary: plan.summary,
+          status: missionStatus,
+          summary: missionSummary,
           selectedAgents: plan.selectedAgents,
           approvalsPending: pendingApprovals,
           traceId,
@@ -742,7 +969,22 @@ export function createWorkerHandler(customStore = null) {
         for (const a of approvalsToInsert) await store.insertApproval(a);
         for (const au of auditsToInsert) await store.appendAudit(au);
 
-        return jsonResp({ missionId, status: 'queued', traceId, statusUrl: `/api/v1/missions/${missionId}` }, 202, traceId, appEnv);
+        return jsonResp(
+          {
+            missionId,
+            status: approvalMode === 'autonomous' ? missionStatus : 'queued',
+            approvalMode,
+            autoJudged: approvalMode === 'autonomous',
+            verdict: approvalMode === 'autonomous' ? (missionStatus === 'rejected' ? 'rejected_auto' : 'approved_auto') : 'pending_human',
+            decisions: autoDecisions,
+            summary: missionSummary,
+            traceId,
+            statusUrl: `/api/v1/missions/${missionId}`,
+          },
+          202,
+          traceId,
+          appEnv,
+        );
       }
 
       if (p === '/api/v1/missions' && method === 'GET') {
