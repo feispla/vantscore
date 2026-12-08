@@ -1054,7 +1054,7 @@ function VantsCoreApp() {
       <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:shrink-0 lg:sticky lg:top-0 lg:h-screen border-r border-zinc-800/80 bg-[#0C0C10]/95 backdrop-blur-md">
         <div className="h-16 px-5 border-b border-zinc-800/80 flex items-center gap-3">
           <div className="w-9 h-9 rounded-lg bg-zinc-950 border border-red-500/40 p-1.5 flex items-center justify-center shrink-0 shadow-sm shadow-red-900/40">
-            <img src="/vants-logo.png" alt="VANTS" className="w-full h-full object-contain" />
+            <img src={`${import.meta.env.BASE_URL}vants-logo.png`} alt="VANTS" className="w-full h-full object-contain" />
           </div>
           <div className="min-w-0">
             <div className="text-sm font-bold tracking-tight text-zinc-50 leading-none">
@@ -1135,7 +1135,7 @@ function VantsCoreApp() {
             <div className="h-16 px-4 border-b border-zinc-800 flex items-center justify-between">
               <div className="flex items-center gap-2.5">
                 <div className="w-8 h-8 rounded-lg bg-zinc-950 border border-red-500/40 p-1 flex items-center justify-center">
-                  <img src="/vants-logo.png" alt="VANTS" className="w-full h-full object-contain" />
+                  <img src={`${import.meta.env.BASE_URL}vants-logo.png`} alt="VANTS" className="w-full h-full object-contain" />
                 </div>
                 <span className="text-sm font-bold text-zinc-50">VANTS Core</span>
               </div>

@@ -361,12 +361,15 @@ export const STRUCTURED_PRESETS: StructuredPreset[] = [
   },
 ];
 
+/** Base pública de la app (/ai/ en vants.cc). Fuera de Vite (tests con tsx) vale '/'. */
+const BASE_PUBLICA: string = (import.meta as { env?: { BASE_URL?: string } }).env?.BASE_URL ?? '/';
+
 export const SAMPLE_IMAGES: SampleImageOption[] = [
   {
     id: 'architecture',
     title: 'Pabellón costero',
     caption: 'Hormigón visto, madera y ventanales frente al mar',
-    src: '/src/assets/images/sample_architecture_studio_1795583890036.jpg',
+    src: `${BASE_PUBLICA}src/assets/images/sample_architecture_studio_1795583890036.jpg`,
     defaultPrompt:
       'Identifica los materiales arquitectónicos principales de esta construcción, analiza cómo aprovecha la luz natural y sugiere 3 etiquetas descriptivas para un catálogo editorial.',
   },
@@ -374,7 +377,7 @@ export const SAMPLE_IMAGES: SampleImageOption[] = [
     id: 'coffee',
     title: 'Estación de café filtrado',
     caption: 'Granos tostados, gotero cerámico y tetera de latón',
-    src: '/src/assets/images/sample_coffee_lab_1795583891348.jpg',
+    src: `${BASE_PUBLICA}src/assets/images/sample_coffee_lab_1795583891348.jpg`,
     defaultPrompt:
       'Enumera los objetos visibles en esta preparación de café filtrado, estima el nivel de tueste de los granos y redacta una breve descripción para tienda en línea.',
   },

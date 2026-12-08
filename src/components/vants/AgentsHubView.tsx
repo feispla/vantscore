@@ -152,14 +152,14 @@ export function AgentsHubView({
           <div className="flex flex-col justify-center gap-5 min-w-0">
             <div className="flex items-center gap-3">
               <div className="w-12 h-12 rounded-xl bg-zinc-950 border border-red-500/50 p-2 shadow-lg shadow-red-950/50">
-                <img src="/vants-logo.png" alt="VANTS AI" className="w-full h-full object-contain" />
+                <img src={`${import.meta.env.BASE_URL}vants-logo.png`} alt="VANTS AI" className="w-full h-full object-contain" />
               </div>
               <div className="min-w-0">
                 <h2 className="text-3xl sm:text-4xl font-bold tracking-tight text-zinc-50 vants-hero-title">
                   VANTS <span className="text-red-500">AI</span>
                 </h2>
                 <p className="font-mono text-[11px] text-red-400/90 mt-0.5 tracking-wider uppercase">
-                  Central de Agentes · ai.vants.cc
+                  Central de Agentes · vants.cc/ai
                 </p>
               </div>
             </div>
@@ -227,7 +227,7 @@ export function AgentsHubView({
               <div className="vants-radar-sweep absolute inset-0 rounded-full" />
               <div className="absolute inset-0 flex items-center justify-center">
                 <div className="w-12 h-12 rounded-xl bg-zinc-950 border border-red-500/50 p-2">
-                  <img src="/vants-logo.png" alt="" className="w-full h-full object-contain" />
+                  <img src={`${import.meta.env.BASE_URL}vants-logo.png`} alt="" className="w-full h-full object-contain" />
                 </div>
               </div>
               {VANTS_AGENTS.map((agent, index) => {
