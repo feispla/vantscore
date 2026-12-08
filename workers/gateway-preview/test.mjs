@@ -11,8 +11,15 @@ const env = {
   VANTS_BUS_SECRET: 'preview-edge-bus-secret',
 };
 
-// 1. Health & Readiness
+// 1. Visual Preview Console UI + Health & Readiness
 {
+  const ui = await worker.fetch(new Request('https://preview.internal/'), env);
+  assert.equal(ui.status, 200);
+  assert.match(ui.headers.get('content-type') || '', /text\/html/);
+  assert.equal(ui.headers.get('x-robots-tag'), 'noindex, nofollow');
+  const html = await ui.text();
+  assert.match(html, /VANTS Command · AI Gateway Preview/);
+
   const h = await worker.fetch(new Request('https://preview.internal/healthz'), env);
   assert.equal(h.status, 200);
   const body = await h.json();

@@ -13,6 +13,8 @@
  *  - Verificación HMAC-SHA256 timing-safe con anti-replay (<=300 s) en /internal/v1/events.
  */
 
+import { renderPreviewConsoleHtml } from './ui.js';
+
 const AGENTS = [
   { id: 'scout', label: 'ScoutAgent', status: 'available', capabilities: ['scouting', 'telemetry', 'profiles'] },
   { id: 'tactics', label: 'TacticsAgent', status: 'available', capabilities: ['maps', 'strategy', 'matchups'] },
@@ -537,6 +539,19 @@ export function createWorkerHandler(customStore = null) {
       const url = new URL(req.url);
       const p = url.pathname.replace(/\/+$/, '') || '/';
       const method = req.method.toUpperCase();
+
+      if ((p === '/' || p === '/ui') && method === 'GET') {
+        return new Response(renderPreviewConsoleHtml(), {
+          status: 200,
+          headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'cache-control': 'no-store',
+            'x-trace-id': traceId,
+            'x-robots-tag': 'noindex, nofollow',
+            'x-vants-gateway-env': appEnv,
+          },
+        });
+      }
 
       if (p === '/healthz' && method === 'GET') {
         return jsonResp({ ok: true, service: 'vants-ai-gateway-preview', runtime: 'cloudflare-workers', env: appEnv, dryRun }, 200, traceId, appEnv);
