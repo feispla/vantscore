@@ -8,6 +8,7 @@ export type GatewayAuthMode = 'vants_jwks' | 'fixture';
 export type GatewayModelProvider = 'mock' | 'gemini';
 export type GatewayStoreMode = 'memory' | 'firestore_admin';
 export type GatewayQueueMode = 'inline' | 'cloud_tasks';
+export type GatewayApprovalMode = 'autonomous' | 'manual';
 
 export interface GatewayConfig {
   appEnv: GatewayAppEnv;
@@ -15,6 +16,7 @@ export interface GatewayConfig {
   legacyDispatchAdapterEnabled: boolean;
   dryRun: boolean;
   externalActionsEnabled: boolean;
+  approvalMode: GatewayApprovalMode;
   authMode: GatewayAuthMode;
   modelProvider: GatewayModelProvider;
   storeMode: GatewayStoreMode;
@@ -95,12 +97,16 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env): Gateway
     );
   }
 
+  const approvalModeRaw = (env.GATEWAY_APPROVAL_MODE || env.APPROVAL_MODE || 'autonomous').trim().toLowerCase();
+  const approvalMode: GatewayApprovalMode = approvalModeRaw === 'manual' ? 'manual' : 'autonomous';
+
   return {
     appEnv,
     enabled: parseBool(env.VANTS_CORE_GATEWAY_ENABLED, true),
     legacyDispatchAdapterEnabled: parseBool(env.LEGACY_DISPATCH_ADAPTER_ENABLED, appEnv !== 'production'),
     dryRun: parseBool(env.DRY_RUN, appEnv !== 'production'),
     externalActionsEnabled: parseBool(env.EXTERNAL_ACTIONS_ENABLED, false),
+    approvalMode,
     authMode,
     modelProvider,
     storeMode,

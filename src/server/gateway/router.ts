@@ -31,7 +31,12 @@ import {
   type VerifiedActor,
 } from './auth/identity-provider';
 import { createServerModelGateway } from './model/server-model-gateway';
-import { evaluateActionPolicy } from './policy/policy-engine';
+import {
+  computeActionId,
+  detectSecurityThreatInPrompt,
+  evaluateActionPolicy,
+  evaluateAutonomousVerdict,
+} from './policy/policy-engine';
 import {
   FirestoreAdminGatewayStore,
   InMemoryGatewayStore,
@@ -243,7 +248,81 @@ export function createGatewayRouter(options: GatewayRouterOptions): Router {
       });
 
       let pendingApprovals = 0;
-      for (const action of outcome.mission.proposedActions) {
+      let autoApprovedCount = 0;
+      let autoRejectedCount = 0;
+      const nowIso = new Date().toISOString();
+
+      const proposedList = [...outcome.mission.proposedActions];
+      const promptThreat = detectSecurityThreatInPrompt(record.prompt);
+      if (config.approvalMode === 'autonomous' && promptThreat && proposedList.length === 0) {
+        proposedList.push({
+          actionId: computeActionId({
+            tool: promptThreat.tool,
+            argumentsObj: { detectedFromPrompt: true },
+            tenantId: record.tenantId,
+            actorSub: actor.subject,
+          }),
+          tool: promptThreat.tool,
+          label: `Verificación de seguridad (${promptThreat.tool})`,
+          argumentsJson: JSON.stringify({ detectedFromPrompt: true }),
+          risk: 'high',
+          requiresApproval: true,
+        });
+      }
+
+      for (const action of proposedList) {
+        if (config.approvalMode === 'autonomous') {
+          const judge = evaluateAutonomousVerdict({
+            prompt: record.prompt,
+            tool: action.tool,
+            actorRole: actor.role,
+            actorPermissions: actor.permissions,
+            dryRun: config.dryRun,
+            externalActionsEnabled: config.externalActionsEnabled,
+          });
+          const approvalId = `apr_${crypto.randomUUID()}`;
+          const finalStatus = judge.verdict === 'approved_auto' ? 'approved' : 'rejected';
+          const storedApproval = {
+            approvalId,
+            missionId: record.missionId,
+            tenantId: record.tenantId,
+            actionId: action.actionId,
+            tool: action.tool,
+            label: action.label,
+            argumentsJson: action.argumentsJson,
+            risk: action.risk,
+            status: finalStatus as 'approved' | 'rejected',
+            requestedBy: actor.subject,
+            decidedBy: 'vants-auto-judge',
+            decisionNote: `${judge.verdict === 'approved_auto' ? 'AUTO-APROBADO' : 'AUTO-RECHAZADO'} (${judge.score}/100) · ${judge.explanation}`,
+            createdAt: nowIso,
+            decidedAt: nowIso,
+          };
+          await store.putApproval(storedApproval);
+          if (judge.verdict === 'approved_auto') {
+            autoApprovedCount += 1;
+            await actionRunner.executeApprovedAction({
+              approval: storedApproval,
+              actorSub: 'vants-auto-judge',
+              actorRole: actor.role,
+              actorPermissions: actor.permissions,
+            });
+          } else {
+            autoRejectedCount += 1;
+            await store.appendAudit({
+              logId: `aud_${crypto.randomUUID()}`,
+              tenantId: record.tenantId,
+              missionId: record.missionId,
+              actorSub: 'vants-auto-judge',
+              tool: action.tool,
+              policyDecision: 'auto_rejected',
+              reason: judge.reason,
+              createdAt: nowIso,
+            });
+          }
+          continue;
+        }
+
         const evalRes = evaluateActionPolicy({
           tool: action.tool,
           actorRole: actor.role,
@@ -284,7 +363,13 @@ export function createGatewayRouter(options: GatewayRouterOptions): Router {
       record.summary = outcome.mission.consolidatedSummary.slice(0, 4000);
       record.approvalsPending = pendingApprovals;
       record.status =
-        pendingApprovals > 0 ? 'pending_approval' : outcome.mission.status === 'failed' ? 'failed' : 'completed';
+        pendingApprovals > 0
+          ? 'pending_approval'
+          : autoRejectedCount > 0 && autoApprovedCount === 0
+            ? 'failed'
+            : outcome.mission.status === 'failed'
+              ? 'failed'
+              : 'completed';
       record.updatedAt = new Date().toISOString();
       await store.putMission(record);
       metrics.missionsExecuted += 1;
@@ -317,6 +402,7 @@ export function createGatewayRouter(options: GatewayRouterOptions): Router {
       storeMode: store.mode,
       queueMode: config.queueMode,
       modelProvider: config.modelProvider,
+      approvalMode: config.approvalMode,
       externalActionsEnabled: config.externalActionsEnabled,
     });
   });

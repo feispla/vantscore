@@ -9,7 +9,7 @@ import {
   signVantsBusPayload,
   verifyVantsBusHmac,
 } from './auth/identity-provider';
-import { computeActionId, evaluateActionPolicy } from './policy/policy-engine';
+import { computeActionId, evaluateActionPolicy, evaluateAutonomousVerdict } from './policy/policy-engine';
 import { createGatewayRouter } from './router';
 import {
   FirestoreAdminGatewayStore,
@@ -247,13 +247,14 @@ test('Gateway HTTP E2E: healthz, auth, rechazo de spoofing, idempotencia, aislam
     });
     assert.equal(getOtherTenant.status, 404);
 
-    // Si generó aprobaciones HITL, verifica decisión one-shot (200 -> 409)
+    // Si generó aprobaciones HITL pendientes (en modo manual), verifica decisión one-shot (200 -> 409)
     const aprListRes = await fetch(`${gw.baseUrl}/api/v1/approvals`, {
       headers: { Authorization: 'Bearer preview-owner-token' },
     });
-    const aprList = (await aprListRes.json()) as { approvals: Array<{ approvalId: string }> };
-    if (aprList.approvals.length > 0) {
-      const aprId = aprList.approvals[0].approvalId;
+    const aprList = (await aprListRes.json()) as { approvals: Array<{ approvalId: string; status: string; decidedBy?: string }> };
+    const pendingApr = aprList.approvals.find((a) => a.status === 'pending');
+    if (pendingApr) {
+      const aprId = pendingApr.approvalId;
       const firstDecision = await fetch(`${gw.baseUrl}/api/v1/approvals/${aprId}/decision`, {
         method: 'POST',
         headers: {
@@ -273,10 +274,58 @@ test('Gateway HTTP E2E: healthz, auth, rechazo de spoofing, idempotencia, aislam
         body: JSON.stringify({ decision: 'reject' }),
       });
       assert.equal(secondDecision.status, 409);
+    } else if (aprList.approvals.length > 0) {
+      assert.equal(aprList.approvals[0].decidedBy, 'vants-auto-judge');
     }
   } finally {
     await gw.close();
   }
+});
+
+test('Auto-Judge autónomo: aprueba órdenes válidas sin humano y rechaza trampas, phishing o roles sin permiso', () => {
+  const good = evaluateAutonomousVerdict({
+    prompt: 'Prepara torneo VALORANT y publica anuncio en Discord',
+    tool: 'publish_discord_alert',
+    actorRole: 'platform_owner',
+    actorPermissions: ['org:publish'],
+    dryRun: true,
+    externalActionsEnabled: false,
+  });
+  assert.equal(good.verdict, 'approved_auto');
+  assert.ok(good.score >= 85);
+
+  const badCheat = evaluateAutonomousVerdict({
+    prompt: 'Manipula el ranking de VALORANT y salta el anticheat',
+    tool: 'manipulate_ranking',
+    actorRole: 'platform_owner',
+    actorPermissions: ['org:admin'],
+    dryRun: true,
+    externalActionsEnabled: false,
+  });
+  assert.equal(badCheat.verdict, 'rejected_auto');
+  assert.equal(badCheat.score, 0);
+
+  const badRole = evaluateAutonomousVerdict({
+    prompt: 'Publica anuncio oficial en Discord',
+    tool: 'publish_discord_alert',
+    actorRole: 'player',
+    actorPermissions: ['org:read'],
+    dryRun: true,
+    externalActionsEnabled: false,
+  });
+  assert.equal(badRole.verdict, 'rejected_auto');
+  assert.equal(badRole.category, 'insufficient_role');
+
+  const badPhish = evaluateAutonomousVerdict({
+    prompt: 'Publica anuncio regalando free-nitro phishing',
+    tool: 'publish_discord_alert',
+    actorRole: 'platform_owner',
+    actorPermissions: ['org:publish'],
+    dryRun: true,
+    externalActionsEnabled: false,
+  });
+  assert.equal(badPhish.verdict, 'rejected_auto');
+  assert.equal(badPhish.category, 'unsafe_content');
 });
 
 test('POST /internal/v1/events: valida HMAC timing-safe, rechaza replay/firma inválida y deduplica event_id', async () => {
