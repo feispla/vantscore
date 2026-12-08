@@ -21,6 +21,15 @@ import {
   buildCloudTasksHttpBody,
   verifyCloudTasksOidcToken,
 } from './queue/cloud-tasks';
+import {
+  VantsBusAdapter,
+  assertSafeBusTarget,
+  gatewayEventToLegacyBus,
+  legacyBusToGatewayEvent,
+} from './adapters/vants-bus';
+import { VantsIntegrationsAdapter, validateConnectorUrl } from './adapters/vants-integrations';
+import { ActionRunner } from './services/action-runner';
+import { InMemoryGatewayStore } from './repositories/firestore-admin';
 
 function startTestGateway(envOverrides: NodeJS.ProcessEnv = {}) {
   const cfg = loadGatewayConfig({
@@ -535,4 +544,106 @@ test('PR-2 compatibilidad temporal POST /api/vants/dispatch: exige auth y deriva
   } finally {
     await gw.close();
   }
+});
+
+test('PR-3 VantsBusAdapter + VantsIntegrationsAdapter: conversión HMAC, bloqueo SSRF/prod en Preview y dry-run sink', async () => {
+  const gwEv = legacyBusToGatewayEvent(
+    { type: 'match.finished', data: { match_id: 'm_42', winner: 'VANTS' } },
+    { producer: 'vants-faceit-webhook', tenantId: 'tenant_preview' }
+  );
+  assert.equal(gwEv.schema_version, 1);
+  assert.equal(gwEv.event_name, 'match.finished');
+  assert.equal(gwEv.entity.id, 'm_42');
+
+  const wire = gatewayEventToLegacyBus(gwEv);
+  assert.equal(wire.type, 'match.finished');
+  assert.equal(wire.data.match_id, 'm_42');
+
+  // Preview bloquea cualquier intento de publicar o consultar hosts de producción
+  assert.throws(() => assertSafeBusTarget('https://bus.vants.cc/emit', 'preview'), /PREVIEW_ISOLATION_VIOLATION/);
+  assert.throws(
+    () => validateConnectorUrl('https://int.vants.cc', '/salud', ['int.vants.cc'], 'preview'),
+    /PREVIEW_ISOLATION_VIOLATION/
+  );
+  assert.throws(
+    () => validateConnectorUrl('https://evil.example.com', '/salud', ['preview-int.vants.local'], 'preview'),
+    /SSRF_BLOCKED/
+  );
+  assert.throws(
+    () => validateConnectorUrl('https://preview-int.vants.local', '/admin/secrets', ['preview-int.vants.local'], 'preview'),
+    /CONNECTOR_PATH_DENIED/
+  );
+
+  // En dryRun no sale tráfico de red y se registra en sink
+  const bus = new VantsBusAdapter({
+    busUrl: 'https://preview-bus.vants.local/emit',
+    project: 'vants-preview',
+    secret: 'test-secret',
+    appEnv: 'preview',
+    dryRun: true,
+    externalActionsEnabled: false,
+  });
+  const pub = await bus.publish(gwEv);
+  assert.equal(pub.ok, true);
+  assert.equal(pub.dryRun, true);
+  assert.equal(bus.dryRunSink.length, 1);
+
+  const intAdapter = new VantsIntegrationsAdapter({
+    baseUrl: 'https://preview-int.vants.local',
+    appEnv: 'preview',
+    dryRun: true,
+    allowedHosts: ['preview-int.vants.local'],
+  });
+  const connRes = await intAdapter.getConnectorJson('/salud', 'tr_test');
+  assert.equal(connRes.ok, true);
+  assert.equal(connRes.dryRun, true);
+});
+
+test('PR-3 ActionRunner: bloquea A4 y herramientas fuera de allowlist, simula en dryRun y audita en gateway_tool_audit', async () => {
+  const store = new InMemoryGatewayStore();
+  const runner = new ActionRunner({ store, dryRun: true, externalActionsEnabled: false });
+
+  const deniedA4 = await runner.executeApprovedAction({
+    approval: {
+      approvalId: 'apr_bad',
+      missionId: 'msn_1',
+      tenantId: 't1',
+      actionId: 'act_bad',
+      tool: 'manipulate_ranking',
+      label: 'Bad',
+      argumentsJson: '{}',
+      risk: 'high',
+      status: 'approved',
+      requestedBy: 'u1',
+      createdAt: new Date().toISOString(),
+    },
+    actorSub: 'owner_1',
+    actorRole: 'platform_owner',
+    actorPermissions: ['org:admin'],
+  });
+  assert.equal(deniedA4.status, 'denied');
+
+  const simOk = await runner.executeApprovedAction({
+    approval: {
+      approvalId: 'apr_ok',
+      missionId: 'msn_1',
+      tenantId: 't1',
+      actionId: 'act_ok',
+      tool: 'publish_discord_alert',
+      label: 'Publicar anuncio',
+      argumentsJson: '{"channel":"torneos"}',
+      risk: 'high',
+      status: 'approved',
+      requestedBy: 'u1',
+      createdAt: new Date().toISOString(),
+    },
+    actorSub: 'owner_1',
+    actorRole: 'platform_owner',
+    actorPermissions: ['org:publish'],
+  });
+  assert.equal(simOk.status, 'simulated_dry_run');
+  assert.equal(simOk.simulated, true);
+
+  const logs = await store.listAudit('t1');
+  assert.equal(logs.length, 2);
 });

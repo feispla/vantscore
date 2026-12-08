@@ -44,6 +44,7 @@ import {
   verifyCloudTasksOidcToken,
   type TaskDispatcher,
 } from './queue/cloud-tasks';
+import { ActionRunner } from './services/action-runner';
 
 declare global {
   namespace Express {
@@ -168,6 +169,11 @@ export function createGatewayRouter(options: GatewayRouterOptions): Router {
   const orchestrator = new VantsOrchestrator(coreRepo, modelGateway, undefined, {
     agentTimeoutMs: config.maxAgentRuntimeMs,
     tokenBudget: config.maxMissionTokens,
+  });
+  const actionRunner = new ActionRunner({
+    store,
+    dryRun: config.dryRun,
+    externalActionsEnabled: config.externalActionsEnabled,
   });
 
   const metrics = {
@@ -511,6 +517,16 @@ export function createGatewayRouter(options: GatewayRouterOptions): Router {
     }
 
     metrics.approvalsDecided += 1;
+    let execution = null;
+    if (result.approval.status === 'approved') {
+      execution = await actionRunner.executeApprovedAction({
+        approval: result.approval,
+        actorSub: actor.subject,
+        actorRole: actor.role,
+        actorPermissions: actor.permissions,
+      });
+    }
+
     const parent = await store.getMission(result.approval.missionId);
     if (parent) {
       const tenantApprovals = await store.listApprovals(actor.tenantId);
@@ -527,6 +543,7 @@ export function createGatewayRouter(options: GatewayRouterOptions): Router {
     res.status(200).json({
       approvalId: result.approval.approvalId,
       status: result.approval.status,
+      execution,
       dryRun: config.dryRun,
       traceId,
     });
