@@ -821,3 +821,21 @@ test('agent_messages / agent_memory: create-only, owner-scoped y actores validos
     false
   );
 });
+
+test('PR-2: firestore.rules bloquea acceso directo de clientes a las 8 colecciones gateway_*', () => {
+  const rulesSrc = fs.readFileSync(path.resolve('./firestore.rules'), 'utf8');
+  const gatewayCollections = [
+    'gateway_missions',
+    'gateway_agent_runs',
+    'gateway_approvals',
+    'gateway_tool_audit',
+    'gateway_usage',
+    'gateway_agent_memory',
+    'gateway_event_inbox',
+    'gateway_idempotency',
+  ];
+  for (const col of gatewayCollections) {
+    const pattern = new RegExp(`match\\s+/${col}/\\{[^}]+\\}\\s*\\{[\\s\\S]*?allow\\s+read,\\s*write:\\s*if\\s+false;`);
+    assert.match(rulesSrc, pattern, `firestore.rules debe denegar read/write de clientes en ${col}`);
+  }
+});

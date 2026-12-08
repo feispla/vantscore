@@ -58,6 +58,8 @@ import {
   type GoogleLegacySiteVerifyResponse,
   type RecaptchaEnterpriseAction,
 } from './src/utils/recaptchaEnterprise';
+import { loadGatewayConfig } from './src/server/gateway/config';
+import { createGatewayRouter } from './src/server/gateway/router';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -228,6 +230,11 @@ function getStructuredSchema(presetId: string) {
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '10mb' }));
+
+  const gatewayConfig = loadGatewayConfig(process.env);
+  if (gatewayConfig.enabled) {
+    app.use(createGatewayRouter({ config: gatewayConfig }));
+  }
 
   app.post('/api/ai-logic/generate', async (req, res) => {
     const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';

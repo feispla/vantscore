@@ -790,5 +790,32 @@ service cloud.firestore {
         && isValidId(memoryId)
         && existing().ownerUid == request.auth.uid;
     }
+
+    // PR-2: VANTS AI Gateway server-only collections (deny-all from clients;
+    // accessed exclusively via server-side Firestore Admin / ADC on Cloud Run).
+    match /gateway_missions/{missionId} {
+      allow read, write: if false;
+    }
+    match /gateway_agent_runs/{runId} {
+      allow read, write: if false;
+    }
+    match /gateway_approvals/{approvalId} {
+      allow read, write: if false;
+    }
+    match /gateway_tool_audit/{logId} {
+      allow read, write: if false;
+    }
+    match /gateway_usage/{usageId} {
+      allow read, write: if false;
+    }
+    match /gateway_agent_memory/{memoryId} {
+      allow read, write: if false;
+    }
+    match /gateway_event_inbox/{eventId} {
+      allow read, write: if false;
+    }
+    match /gateway_idempotency/{keyHash} {
+      allow read, write: if false;
+    }
   }
 }
