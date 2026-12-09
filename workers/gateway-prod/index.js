@@ -112,7 +112,7 @@ function defaultPermsForRole(role) {
   return ['org:read'];
 }
 
-export async function verifyRs256Jwt(token, { issuer, audience, jwksUrl, fetchImpl, jwksCache, nowSec = () => Math.floor(Date.now() / 1000) }) {
+export async function verifyRs256Jwt(token, { issuer, audience, jwksUrl, ownerEmails = '', fetchImpl, jwksCache, nowSec = () => Math.floor(Date.now() / 1000) }) {
   const parts = String(token || '').split('.');
   if (parts.length !== 3) return null;
   const [hB64, pB64, sB64] = parts;
@@ -152,11 +152,28 @@ export async function verifyRs256Jwt(token, { issuer, audience, jwksUrl, fetchIm
   );
   if (!valid) return null;
 
-  const role = normalizeRole(payload.role || payload['https://vants.cc/role']);
+  const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
+  const ownerSet = new Set(
+    String(ownerEmails || '')
+      .split(',')
+      .map((x) => x.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  const explicitRole = payload.role || payload['https://vants.cc/role'];
+  const isOwnerEmail = Boolean(email && payload.email_verified !== false && ownerSet.has(email));
+  const role = isOwnerEmail ? 'platform_owner' : normalizeRole(explicitRole);
   const perms = Array.isArray(payload.permissions) ? payload.permissions.map(String) : defaultPermsForRole(role);
+  const sub = String(payload.sub || 'usr_vants');
+  const tenantId =
+    payload.tenant_id ||
+    payload.org_id ||
+    (role === 'platform_owner' || role === 'org_owner' ? 'vants_org_main' : `player_${sub.slice(0, 48)}`);
+
   return {
-    subject: String(payload.sub || 'usr_vants'),
-    tenantId: String(payload.tenant_id || payload.org_id || 'vants_org_main'),
+    subject: sub,
+    email: email || undefined,
+    name: typeof payload.name === 'string' ? payload.name.slice(0, 80) : undefined,
+    tenantId: String(tenantId),
     role,
     permissions: perms,
     authType: 'rs256_jwt',
@@ -620,6 +637,7 @@ async function authenticateProduction(req, env, fetchImpl, jwksCache) {
     issuer: String(env.VANTS_AUTH_ISSUER || 'https://vants.cc').trim(),
     audience: String(env.VANTS_AUTH_AUDIENCE || 'https://api.vants.app').trim(),
     jwksUrl: String(env.VANTS_AUTH_JWKS_URL || 'https://vants.cc/.well-known/jwks.json').trim(),
+    ownerEmails: String(env.OWNER_EMAILS || '').trim(),
     fetchImpl: jwksFetch,
     jwksCache,
   });
@@ -827,6 +845,21 @@ export function createProductionGatewayHandler(customStore = null, customFetch =
         return jsonResp({ code: authRes.error, message: 'Production authentication required', traceId }, authRes.status, traceId);
       }
       const actor = authRes.actor;
+
+      if (p === '/api/v1/whoami' && method === 'GET') {
+        return jsonResp(
+          {
+            subject: actor.subject,
+            email: actor.email || null,
+            name: actor.name || null,
+            role: actor.role,
+            tenantId: actor.tenantId,
+            authType: actor.authType,
+          },
+          200,
+          traceId,
+        );
+      }
 
       if (p === '/api/v1/agents' && method === 'GET') {
         return jsonResp({ agents: AGENTS }, 200, traceId);

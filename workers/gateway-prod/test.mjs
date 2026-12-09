@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { createProductionGatewayHandler } from './index.js';
+import { createVantsAiWorker } from './vants-ai-worker.js';
 
 // Generate ephemeral RSA-2048 keypair for real WebCrypto RS256 JWKS verification tests
 const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -84,6 +85,7 @@ const prodEnv = {
   VANTS_BUS_SECRET: 'test-bus-hmac-secret',
   VANTS_BUS_PROJECT: 'vants-gateway',
   GATEWAY_SERVICE_TOKEN: 'test-internal-service-token-64',
+  OWNER_EMAILS: 'feispla@hotmail.com,feisplaa@gmail.com',
   VANTS_BUS: fakeBusBinding,
 };
 
@@ -188,4 +190,69 @@ const prodEnv = {
   assert.equal(cronRes.cursor, 102);
 }
 
-console.log('OK: Production vants-ai-gateway tests passed (all 5 suites)');
+// 6. OWNER_EMAILS grants platform_owner via real RS256 email claim (no role claim in JWT) & vants-ai serves valid UI + strips cookies
+{
+  const now = Math.floor(Date.now() / 1000);
+  const ownerEmailOnlyJwt = signRs256({
+    iss: 'https://vants.cc',
+    aud: 'https://api.vants.app',
+    sub: 'vants|1e525901',
+    email: 'feispla@hotmail.com',
+    email_verified: true,
+    name: 'feispla',
+    iat: now - 5,
+    exp: now + 300,
+  });
+  const whoOwner = await worker.fetch(
+    new Request('https://gateway.vants.cc/api/v1/whoami', { headers: { Authorization: `Bearer ${ownerEmailOnlyJwt}` } }),
+    prodEnv,
+  );
+  assert.equal(whoOwner.status, 200);
+  const whoData = await whoOwner.json();
+  assert.equal(whoData.role, 'platform_owner');
+  assert.equal(whoData.tenantId, 'vants_org_main');
+
+  const regularEmailJwt = signRs256({
+    iss: 'https://vants.cc',
+    aud: 'https://api.vants.app',
+    sub: 'google-oauth2|99999',
+    email: 'jugador@example.com',
+    email_verified: true,
+    iat: now - 5,
+    exp: now + 300,
+  });
+  const whoPlayer = await worker.fetch(
+    new Request('https://gateway.vants.cc/api/v1/whoami', { headers: { Authorization: `Bearer ${regularEmailJwt}` } }),
+    prodEnv,
+  );
+  const whoPlayerData = await whoPlayer.json();
+  assert.equal(whoPlayerData.role, 'player');
+  assert.match(whoPlayerData.tenantId, /^player_/);
+
+  // Verify vants-ai worker HTML & inline script syntax + cookie stripping on /ai/gw/
+  const vantsAi = createVantsAiWorker();
+  const htmlRes = await vantsAi.fetch(new Request('https://vants.cc/ai/'), { VANTS_GATEWAY: { fetch: (r) => worker.fetch(r, prodEnv) } });
+  assert.equal(htmlRes.status, 200);
+  const html = await htmlRes.text();
+  assert.match(html, /VANTS Command · AI Gateway Produccion/);
+  const sMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(sMatch, 'Production console must include inline script');
+  new Function(sMatch[1]);
+
+  let sawCookie = 'untouched';
+  const proxyRes = await vantsAi.fetch(
+    new Request('https://vants.cc/ai/gw/readyz', { headers: { Cookie: 'vants_rt=secret_cookie' } }),
+    {
+      VANTS_GATEWAY: {
+        async fetch(r) {
+          sawCookie = r.headers.get('cookie');
+          return worker.fetch(r, prodEnv);
+        },
+      },
+    },
+  );
+  assert.equal(proxyRes.status, 200);
+  assert.equal(sawCookie, null, 'Proxy must NEVER leak vants.cc cookies to vants-ai-gateway');
+}
+
+console.log('OK: Production vants-ai-gateway + vants-ai console tests passed (all 6 suites)');
