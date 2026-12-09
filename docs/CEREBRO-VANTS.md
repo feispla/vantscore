@@ -39,7 +39,7 @@ flowchart TB
   GW -- "VANTS_WEB (JWKS)" --> WEB
   BOT -- VANTS_BUS_SERVICE --> BUS
   BOT -- VANTS_INT_SERVICE --> INT
-  BOT -. "HTTPS gateway.vants.cc<br/>(fase 4: pendiente de activar)" .-> GW
+  BOT -. "VANTS_GATEWAY (binding)<br/>se activa con el token" .-> GW
 
   AI -- VANTS_GATEWAY --> GW
   WEB -- VANTS_AI --> AI
@@ -156,7 +156,8 @@ sequenceDiagram
 
 ## 6. Pendientes detectados al hacer este mapa
 
-- [ ] **Fase 4:** activar el puente `vantsbot → gateway` (`VANTS_GATEWAY_URL` + `VANTS_GATEWAY_TOKEN` en el bot y el mismo valor en `GATEWAY_SERVICE_TOKEN` del gateway). El bot debe enviar `Prefer: respond-async` y `x-vants-service-role: staff` solo para staff verificado.
+- [x] **Fase 4 (código):** el bot ya envía `Prefer: respond-async`, `X-VANTS-Service-Role` (`staff` solo con MANAGE_GUILD) y usa el Service Binding `VANTS_GATEWAY` (rama `claude/great-edison-aypx93` de VANTSbot-cf).
+- [ ] **Fase 4 (activación):** cuando el gateway nuevo esté en producción, poner el mismo token en `VANTS_GATEWAY_TOKEN` (vantsbot) y `GATEWAY_SERVICE_TOKEN` (vants-ai-gateway).
 - [ ] **Fase 5:** decidir qué eventos del bus atiende el cron del gateway. Hoy el bus emite `ai.report_ready` y `tournament.dispute`, que no están en su lista permitida.
 - [ ] `bus.vants.cc` aparece en `VANTS_BUS_URL` (vantsbot, vants) pero **no está enrutado a ningún Worker**. Los service bindings funcionan; las llamadas por URL no.
 - [ ] `AGENTE_URL=https://vants-agent.vants.workers.dev` (vantsbot) apunta a un Worker que **no existe** en la cuenta.
