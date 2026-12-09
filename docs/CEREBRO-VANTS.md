@@ -152,12 +152,12 @@ sequenceDiagram
 |---|---|
 | `vants-ai-gateway` | GitHub Actions `deploy-vants-ai-gateway.yml` (vantscore, al cambiar `workers/gateway-prod/**` en `main`). Tests antes de desplegar. |
 | `vants-ai` | GitHub Actions `deploy-vants-ai.yml` (vantscore, cada push a `main`). |
-| `vantsbot` | GitHub Actions `deploy.yml` (VANTSbot-cf, cada push a `main`). |
+| `vantsbot` | **Cloudflare Workers Builds** (conectado a `VANTSGAMES/vantsbot-cf`, rama `main`, `npx wrangler deploy`). GitHub Actions solo ejecuta los tests. |
 
 ## 6. Pendientes detectados al hacer este mapa
 
 - [x] **Fase 4 (código):** el bot ya envía `Prefer: respond-async`, `X-VANTS-Service-Role` (`staff` solo con MANAGE_GUILD) y usa el Service Binding `VANTS_GATEWAY` (rama `claude/great-edison-aypx93` de VANTSbot-cf).
-- [ ] **Fase 4 (activación):** cuando el gateway nuevo esté en producción, poner el mismo token en `VANTS_GATEWAY_TOKEN` (vantsbot) y `GATEWAY_SERVICE_TOKEN` (vants-ai-gateway).
+- [x] **Fase 4 (activación):** token compartido puesto el 9 dic 2026 en `VANTS_GATEWAY_TOKEN` (vantsbot) y `GATEWAY_SERVICE_TOKEN` (vants-ai-gateway).
 - [ ] **Fase 5:** decidir qué eventos del bus atiende el cron del gateway. Hoy el bus emite `ai.report_ready` y `tournament.dispute`, que no están en su lista permitida.
 - [ ] `bus.vants.cc` aparece en `VANTS_BUS_URL` (vantsbot, vants) pero **no está enrutado a ningún Worker**. Los service bindings funcionan; las llamadas por URL no.
 - [ ] `AGENTE_URL=https://vants-agent.vants.workers.dev` (vantsbot) apunta a un Worker que **no existe** en la cuenta.
