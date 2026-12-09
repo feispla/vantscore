@@ -517,6 +517,7 @@ function createMemoryStore() {
     async getIdem(k) { return idem.get(k) || null; },
     async saveMissionAndIdem(k, m) { missions.set(m.missionId, m); idem.set(k, m.missionId); },
     async getMission(id) { return missions.get(id) || null; },
+    async updateMission(id, patch) { const m = missions.get(id); if (m) missions.set(id, { ...m, ...patch }); },
     async listMissions(tenantId, status, limit) {
       return [...missions.values()].filter((m) => m.tenantId === tenantId && (!status || m.status === status)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, limit);
     },
@@ -545,6 +546,10 @@ function createD1Store(db) {
         db.prepare('INSERT OR IGNORE INTO gateway_idempotency (key_hash, mission_id, tenant_id, actor_sub, created_at) VALUES (?, ?, ?, ?, ?)')
           .bind(keyHash, m.missionId, m.tenantId, m.actorSub, m.createdAt),
       ]);
+    },
+    async updateMission(id, patch) {
+      await db.prepare('UPDATE gateway_missions SET status = ?, summary = ?, selected_agents_json = ?, updated_at = ? WHERE mission_id = ?')
+        .bind(patch.status, patch.summary || null, JSON.stringify(patch.selectedAgents || []), patch.updatedAt, id).run();
     },
     async getMission(id) {
       const r = await db.prepare('SELECT * FROM gateway_missions WHERE mission_id = ?').bind(id).first();
@@ -621,7 +626,10 @@ async function authenticateProduction(req, env, fetchImpl, jwksCache) {
   if (serviceSecret && ((svcHeader && timingSafeEqualStr(svcHeader, serviceSecret)) || (bearer && timingSafeEqualStr(bearer, serviceSecret)))) {
     const caller = (req.headers.get('x-vants-caller') || 'vants-internal').trim().slice(0, 64);
     const actorSub = (req.headers.get('x-vants-actor-sub') || `svc:${caller}`).trim().slice(0, 128);
-    const role = normalizeRole(req.headers.get('x-vants-service-role') || 'platform_owner');
+    // Fase 2: un token de servicio NUNCA concede platform_owner. Por defecto es 'player';
+    // el llamador (p. ej. vantsbot) solo puede elevar a staff que él mismo haya verificado.
+    let role = normalizeRole(req.headers.get('x-vants-service-role') || 'player');
+    if (role === 'platform_owner') role = 'org_owner';
     const tenantId = (req.headers.get('x-vants-tenant-id') || 'vants_org_main').trim().slice(0, 64);
     return {
       actor: {
@@ -653,7 +661,7 @@ async function authenticateProduction(req, env, fetchImpl, jwksCache) {
   return { actor };
 }
 
-async function runMissionPipeline({ store, env, fetchImpl, actor, prompt, sourceApp, targetAgent, game, language, idemKey, traceId, dryRun, externalActionsEnabled }) {
+async function runMissionPipeline({ store, env, fetchImpl, actor, prompt, sourceApp, targetAgent, game, language, idemKey, traceId, dryRun, externalActionsEnabled, asyncMode = false, waitUntil = null }) {
   const keyHash = (await sha256Hex(`${actor.tenantId}|${actor.subject}|${idemKey}`)).slice(0, 48);
   const existingId = await store.getIdem(keyHash);
   if (existingId) {
@@ -674,6 +682,66 @@ async function runMissionPipeline({ store, env, fetchImpl, actor, prompt, source
 
   const nowIso = new Date().toISOString();
   const missionId = `msn_${crypto.randomUUID()}`;
+  const statusUrl = `/api/v1/missions/${missionId}`;
+  const baseMission = {
+    missionId,
+    tenantId: actor.tenantId,
+    actorSub: actor.subject,
+    sourceApp,
+    prompt,
+    game,
+    language,
+    approvalsPending: 0,
+    traceId,
+    createdAt: nowIso,
+  };
+
+  // Fase 3: modo asincrono (Prefer: respond-async). Responde 202 'queued' al instante
+  // (Discord exige respuesta en <3 s) y procesa Gemini + Auto-Judge en segundo plano.
+  if (asyncMode && typeof waitUntil === 'function') {
+    await store.saveMissionAndIdem(keyHash, { ...baseMission, status: 'queued', summary: '', selectedAgents: [], updatedAt: nowIso });
+    const job = executeMission({ store, env, fetchImpl, actor, prompt, sourceApp, targetAgent, game, language, dryRun, externalActionsEnabled, missionId, nowIso })
+      .then((r) => store.updateMission(missionId, { status: r.missionStatus, summary: r.missionSummary, selectedAgents: r.plan.selectedAgents, updatedAt: new Date().toISOString() }))
+      .catch(async (err) => {
+        console.error(JSON.stringify({ msg: 'mission_async_failed', missionId, traceId, error: String(err?.message || err).slice(0, 200) }));
+        await store.updateMission(missionId, { status: 'failed', summary: 'Error interno procesando la mision.', selectedAgents: [], updatedAt: new Date().toISOString() }).catch(() => {});
+      });
+    waitUntil(job);
+    return { status: 202, body: { missionId, status: 'queued', approvalMode: 'autonomous', async: true, traceId, statusUrl } };
+  }
+
+  const { plan, decisions, missionStatus, missionSummary } = await executeMission({ store, env, fetchImpl, actor, prompt, sourceApp, targetAgent, game, language, dryRun, externalActionsEnabled, missionId, nowIso });
+
+  const mission = {
+    ...baseMission,
+    status: missionStatus,
+    summary: missionSummary,
+    selectedAgents: plan.selectedAgents,
+    updatedAt: nowIso,
+  };
+
+  await store.saveMissionAndIdem(keyHash, mission);
+
+  return {
+    status: 202,
+    body: {
+      missionId,
+      status: missionStatus,
+      approvalMode: 'autonomous',
+      modelUsed: plan.modelUsed,
+      autoJudged: true,
+      verdict: missionStatus === 'rejected' ? 'rejected_auto' : 'approved_auto',
+      decisions,
+      summary: missionSummary,
+      aiDeliverable: missionStatus === 'rejected' ? '' : plan.deliverable || '',
+      traceId,
+      statusUrl,
+    },
+  };
+}
+
+// Plan (Gemini) + Auto-Judge + ejecucion de acciones. Comun a modo sincrono y asincrono.
+async function executeMission({ store, env, fetchImpl, actor, prompt, sourceApp, targetAgent, game, language, dryRun, externalActionsEnabled, missionId, nowIso }) {
   const plan = await planWithGemini({ prompt, targetAgent, game, language, sourceApp, env, fetchImpl });
 
   let autoApproved = 0;
@@ -756,41 +824,7 @@ async function runMissionPipeline({ store, env, fetchImpl, actor, prompt, source
       ? `Auto-Judge rechazo la orden (${decisions[0]?.score ?? 0}/100): ${decisions[0]?.explanation || 'bloqueada por politica.'}`
       : `${aiHeader}${aiBody}`.slice(0, 1800);
 
-  const mission = {
-    missionId,
-    tenantId: actor.tenantId,
-    actorSub: actor.subject,
-    sourceApp,
-    prompt,
-    game,
-    language,
-    status: missionStatus,
-    summary: missionSummary,
-    selectedAgents: plan.selectedAgents,
-    approvalsPending: 0,
-    traceId,
-    createdAt: nowIso,
-    updatedAt: nowIso,
-  };
-
-  await store.saveMissionAndIdem(keyHash, mission);
-
-  return {
-    status: 202,
-    body: {
-      missionId,
-      status: missionStatus,
-      approvalMode: 'autonomous',
-      modelUsed: plan.modelUsed,
-      autoJudged: true,
-      verdict: missionStatus === 'rejected' ? 'rejected_auto' : 'approved_auto',
-      decisions,
-      summary: missionSummary,
-      aiDeliverable: missionStatus === 'rejected' ? '' : plan.deliverable || '',
-      traceId,
-      statusUrl: `/api/v1/missions/${missionId}`,
-    },
-  };
+  return { plan, decisions, missionStatus, missionSummary };
 }
 
 export function createProductionGatewayHandler(customStore = null, customFetch = null) {
@@ -799,7 +833,7 @@ export function createProductionGatewayHandler(customStore = null, customFetch =
   const jwksCache = { keys: null, loadedAt: 0 };
 
   return {
-    async fetch(req, env = {}) {
+    async fetch(req, env = {}, ctx = null) {
       const appEnv = String(env.APP_ENV || 'production').trim().toLowerCase();
       const authMode = String(env.PREVIEW_AUTH_MODE || env.AUTH_MODE || 'vants_jwks').trim().toLowerCase();
       const dryRun = boolEnv(env.DRY_RUN, false);
@@ -909,6 +943,8 @@ export function createProductionGatewayHandler(customStore = null, customFetch =
           traceId,
           dryRun,
           externalActionsEnabled,
+          asyncMode: /respond-async/i.test(req.headers.get('prefer') || ''),
+          waitUntil: ctx && typeof ctx.waitUntil === 'function' ? (pr) => ctx.waitUntil(pr) : null,
         });
         return jsonResp(out.body, out.status, traceId);
       }
