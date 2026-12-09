@@ -24,15 +24,13 @@ const fakeBusBinding = {
       return new Response(JSON.stringify({ ok: true, id: busPublished.length }), { status: 201 });
     }
     if (req.method === 'GET' && u.pathname === '/events') {
-      return new Response(
-        JSON.stringify({
-          events: [
-            { id: 101, project: 'vants-gateway', type: 'player.registered', data: { ignoreLoop: true } },
-            { id: 102, project: 'vants-web', type: 'player.registered', data: { handle: 'FE1SS', game: 'valorant' } },
-          ],
-        }),
-        { status: 200 },
-      );
+      // Igual que el vants-bus real: IDs ULID de texto, campo `source` y filtro `id > since`.
+      const all = [
+        { id: 'evt_01M8FM3X6YGCXZ0KFAZRYJVZV7', source: 'vants-gateway', type: 'player.registered', data: { ignoreLoop: true } },
+        { id: 'evt_01M8FMXEDBR0MCYB2JKAEW7H9C', source: 'vants-web', type: 'player.registered', data: { handle: 'FE1SS', game: 'valorant' } },
+      ];
+      const since = u.searchParams.get('since') || '';
+      return new Response(JSON.stringify({ events: all.filter((e) => !since || e.id > since) }), { status: 200 });
     }
     return new Response('not found', { status: 404 });
   },
@@ -187,7 +185,11 @@ const prodEnv = {
 {
   const cronRes = await worker.scheduled({}, prodEnv);
   assert.equal(cronRes.processed, 1);
-  assert.equal(cronRes.cursor, 102);
+  assert.equal(cronRes.cursor, 'evt_01M8FMXEDBR0MCYB2JKAEW7H9C');
+  // El cursor ULID avanza: la siguiente pasada no relee ni reprocesa los mismos eventos.
+  const cronRes2 = await worker.scheduled({}, prodEnv);
+  assert.equal(cronRes2.processed, 0);
+  assert.equal(cronRes2.cursor, 'evt_01M8FMXEDBR0MCYB2JKAEW7H9C');
 }
 
 // 6. OWNER_EMAILS grants platform_owner via real RS256 email claim (no role claim in JWT) & vants-ai serves valid UI + strips cookies

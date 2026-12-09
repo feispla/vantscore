@@ -441,8 +441,10 @@ async function fetchEventsFromVantsBus(env, sinceId, limit = 10) {
   if (!secret || !env.VANTS_BUS || typeof env.VANTS_BUS.fetch !== 'function') return [];
   const ts = String(Math.floor(Date.now() / 1000));
   const sig = await hmacSha256Hex(secret, `${ts}.`);
+  const qs = new URLSearchParams({ limit: String(limit) });
+  if (sinceId) qs.set('since', String(sinceId));
   const res = await env.VANTS_BUS.fetch(
-    new Request(`https://vants-bus/events?since=${encodeURIComponent(String(sinceId))}&limit=${limit}`, {
+    new Request(`https://vants-bus/events?${qs.toString()}`, {
       method: 'GET',
       headers: {
         'X-VANTS-Project': project,
@@ -451,7 +453,10 @@ async function fetchEventsFromVantsBus(env, sinceId, limit = 10) {
       },
     }),
   );
-  if (!res.ok) return [];
+  if (!res.ok) {
+    console.warn(JSON.stringify({ msg: 'vants_bus_events_fetch_failed', status: res.status, project }));
+    return [];
+  }
   const data = await res.json().catch(() => null);
   return Array.isArray(data?.events) ? data.events : [];
 }
@@ -506,7 +511,7 @@ function createMemoryStore() {
   const approvals = new Map();
   const audits = [];
   const events = new Set();
-  let cursor = 0;
+  let cursor = '';
   return {
     mode: 'memory',
     async getIdem(k) { return idem.get(k) || null; },
@@ -521,7 +526,7 @@ function createMemoryStore() {
     async listAudit(tenantId, limit) { return audits.filter((e) => e.tenantId === tenantId).slice(-limit); },
     async claimEvent(ev) { if (events.has(ev.eventId)) return false; events.add(ev.eventId); return true; },
     async getCursor() { return cursor; },
-    async setCursor(n) { cursor = n; },
+    async setCursor(id) { cursor = String(id || ''); },
     async counts() { return { storedMissions: missions.size, totalApprovals: approvals.size, processedEvents: events.size }; },
   };
 }
@@ -576,7 +581,9 @@ function createD1Store(db) {
     },
     async getCursor() {
       const r = await db.prepare("SELECT last_event_id FROM gateway_cron_cursor WHERE cursor_key = 'vants_bus'").first();
-      return Number(r?.last_event_id || 0);
+      // VANTS-BUS usa IDs ULID de texto (evt_01...), ordenables lexicograficamente.
+      const v = r?.last_event_id;
+      return v === null || v === undefined || v === 0 || v === '0' ? '' : String(v);
     },
     async setCursor(lastId) {
       await db.prepare("INSERT INTO gateway_cron_cursor (cursor_key, last_event_id, updated_at) VALUES ('vants_bus', ?, ?) ON CONFLICT(cursor_key) DO UPDATE SET last_event_id = excluded.last_event_id, updated_at = excluded.updated_at")
@@ -943,14 +950,15 @@ export function createProductionGatewayHandler(customStore = null, customFetch =
       const externalActionsEnabled = boolEnv(env.EXTERNAL_ACTIONS_ENABLED, true);
 
       for (const ev of events) {
-        const evIdNum = Number(ev?.id || 0);
-        if (evIdNum > maxId) maxId = evIdNum;
+        const evId = String(ev?.id ?? '').trim();
+        if (!evId) continue;
+        if (evId > maxId) maxId = evId;
 
         const producer = String(ev?.project || ev?.source || '').trim().toLowerCase();
         const type = String(ev?.type || '').trim();
         if (!type || producer === ownProject || !BUS_EVENT_ALLOWLIST.has(type)) continue;
 
-        const eventKey = `bus_${evIdNum || crypto.randomUUID()}`;
+        const eventKey = `bus_${evId}`;
         const claimed = await store.claimEvent({
           eventId: eventKey,
           producer: producer || 'vants-bus',
@@ -984,7 +992,7 @@ export function createProductionGatewayHandler(customStore = null, customFetch =
         processed += 1;
       }
 
-      if (maxId > since) await store.setCursor(maxId);
+      if (maxId !== since) await store.setCursor(maxId);
       return { processed, cursor: maxId };
     },
   };
