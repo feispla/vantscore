@@ -347,6 +347,68 @@ function safeParseJsonObject(rawText) {
   }
 }
 
+// ── Conocimiento oficial de VANTS (lo mismo que muestra vants.cc) ─────────────
+// Ficha fija (textos oficiales del bot: /planes, /reglas) + datos en vivo de vants-db
+// (binding VANTS_DB, solo SELECT). Se inyecta en el prompt para que la IA no invente.
+const FICHA_VANTS = [
+  'VANTS GAMES: arena competitiva de esports de Venezuela y LATAM. Web oficial: https://vants.cc',
+  'Secciones de la web: torneos https://vants.cc/torneos · ranking https://vants.cc/ranking · equipos https://vants.cc/equipos · jugadores https://vants.cc/jugadores · clips https://vants.cc/clips · creadores https://vants.cc/creadores · membresias https://vants.cc/membresias · tienda https://vants.cc/tienda · perfil https://vants.cc/perfil · asistente IA https://ai.vants.cc',
+  'Membresias VANTS: PRO (insignia PRO, marcos y tarjetas premium, sello PRO junto al nick, cola prioritaria en VANTS RANKED, inscripciones sin fee en torneos abiertos); CREATOR (insignia y sello CREATOR, canal de clips verificado, destacado en la sala de jugadores, soporte directo con el equipo, kit de overlays de marca); SOCIO (insignia SOCIO VANTS, marco de socio, voto en decisiones del circuito, descuentos en la tienda oficial, acceso al Discord privado).',
+  'Precios de las membresias: POR ANUNCIAR (todavia no hay precios publicados). Pagos seguros con Stripe (tarjeta, Klarna, Link y mas). Detalles y activacion: https://vants.cc/membresias',
+  'Codigo de conducta: 1) respeto ante todo, sin insultos, acoso ni toxicidad; 2) juego limpio: cero cheats, smurfing o bugs, la trampa es ban permanente; 3) si te inscribes a un torneo o ranked, presentate (no-shows repetidos se sancionan); 4) sin spam ni publicidad; 5) nada NSFW; 6) las disputas se reportan al staff por privado; 7) las sanciones del staff se comunican por privado y la reincidencia agrava la pena.',
+  'Soporte: en el Discord de VANTS con el comando /soporte (abre ticket con el staff).',
+].join('\n');
+
+const CONOCIMIENTO_TTL_MS = 5 * 60 * 1000;
+let conocimientoCache = { db: null, at: 0, texto: '' };
+
+function lineaFecha(v) {
+  const t = Date.parse(String(v || ''));
+  return Number.isFinite(t) ? new Date(t).toISOString().slice(0, 10) : 'fecha por anunciar';
+}
+
+async function conocimientoVants(env, now = Date.now()) {
+  const db = env && env.VANTS_DB && typeof env.VANTS_DB.prepare === 'function' ? env.VANTS_DB : null;
+  if (!db) return FICHA_VANTS;
+  if (conocimientoCache.db === db && conocimientoCache.texto && now - conocimientoCache.at < CONOCIMIENTO_TTL_MS) {
+    return conocimientoCache.texto;
+  }
+  const leer = async (sql) => {
+    try { const r = await db.prepare(sql).all(); return (r && r.results) || []; } catch { return []; }
+  };
+  const [juegos, torneos, eventos, temporadas, articulos] = await Promise.all([
+    leer('SELECT nombre FROM pt_games WHERE activo = 1 ORDER BY orden, nombre LIMIT 20'),
+    leer("SELECT slug, nombre, game_slug, estado, region, prize_value, prize_currency, fee, max_teams, starts_at FROM pt_torneos WHERE COALESCE(is_demo, 0) = 0 AND estado NOT IN ('finished', 'cancelled', 'finalizado', 'cancelado') ORDER BY COALESCE(starts_at, '9999') LIMIT 8"),
+    leer('SELECT titulo, tipo, juego, empieza, url FROM integ_eventos ORDER BY empieza DESC LIMIT 5'),
+    leer("SELECT nombre, status FROM seasons WHERE status = 'active' LIMIT 1"),
+    leer("SELECT slug, titulo, publicado_at FROM pt_articulos WHERE estado = 'published' AND COALESCE(is_demo, 0) = 0 ORDER BY publicado_at DESC LIMIT 5"),
+  ]);
+  const partes = [FICHA_VANTS];
+  if (juegos.length) partes.push(`Juegos activos en la web: ${juegos.map((j) => j.nombre).join(', ')}.`);
+  if (temporadas.length) partes.push(`Temporada actual: ${temporadas[0].nombre}.`);
+  if (torneos.length) {
+    partes.push('Torneos abiertos o proximos (https://vants.cc/torneos):');
+    for (const t of torneos) {
+      const premio = t.prize_value ? `${t.prize_value} ${t.prize_currency || ''}`.trim() : 'premio por anunciar';
+      const fee = Number(t.fee) > 0 ? `inscripcion ${t.fee} ${t.prize_currency || ''}`.trim() : 'inscripcion gratis';
+      partes.push(`- ${t.nombre} (${t.game_slug || 'juego'}, ${t.region || 'region por anunciar'}, estado ${t.estado}, ${t.max_teams || '?'} equipos max, ${fee}, ${premio}, inicio ${lineaFecha(t.starts_at)})`);
+    }
+  } else {
+    partes.push('Torneos: no hay torneos abiertos publicados ahora mismo (ver https://vants.cc/torneos).');
+  }
+  if (eventos.length) {
+    partes.push('Eventos de la comunidad:');
+    for (const e of eventos) partes.push(`- ${e.titulo} (${e.tipo || 'evento'}${e.juego ? `, ${e.juego}` : ''}, ${lineaFecha(e.empieza)}${e.url ? `, ${e.url}` : ''})`);
+  }
+  if (articulos.length) {
+    partes.push('Ultimas noticias publicadas:');
+    for (const a of articulos) partes.push(`- ${a.titulo} (${lineaFecha(a.publicado_at)})`);
+  }
+  const texto = partes.join('\n').slice(0, 6000);
+  conocimientoCache = { db, at: now, texto };
+  return texto;
+}
+
 async function planWithGemini({ prompt, targetAgent, game, language, sourceApp, env, fetchImpl }) {
   const baseline = planDeterministic(prompt, targetAgent);
   const apiKey = String(env.GEMINI_API_KEY || '').trim();
@@ -364,8 +426,9 @@ async function planWithGemini({ prompt, targetAgent, game, language, sourceApp, 
     '{"selectedAgents":["growth"],"summary":"Resumen ejecutivo claro (max 300 chars)","deliverable":"Contenido final listo para publicar o ejecutar (max 700 chars)","proposedActions":[{"tool":"prepare_report","label":"Accion corta","argumentsObj":{},"risk":"low"}]}',
     'Agentes: scout, tactics, sponsor, community, platform_ops, intel, growth, tournament, creator, support.',
     'Herramientas: fetch_player_telemetry, calculate_sponsor_roi, benchmark_competitors, simulate_matchup_plan, prepare_report, draft_announcement, send_tournament_reminder, publish_clip, send_push_notification, publish_discord_alert, send_sponsor_pitch, ban_user.',
-    'NUNCA inventes correos, telefonos, precios, fechas ni enlaces. Si el usuario necesita contacto, precios o detalles oficiales, indicale que los consulte en https://vants.cc o con el staff en el Discord de VANTS.',
+    'NUNCA inventes correos, telefonos, precios, fechas ni enlaces. Para precios, torneos, fechas, membresias, reglas y enlaces usa SOLO los DATOS OFICIALES DE VANTS de abajo; si algo no aparece ahi, di que aun no esta publicado y remite a https://vants.cc o al staff en el Discord de VANTS (/soporte).',
     'Responde en el idioma del usuario, con tono cercano de esports, explicando los pasos de forma clara.',
+    `DATOS OFICIALES DE VANTS (actualizados):\n${await conocimientoVants(env)}`,
   ].join(' ');
 
   const payload = JSON.stringify({

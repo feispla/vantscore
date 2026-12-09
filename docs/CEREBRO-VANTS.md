@@ -135,7 +135,7 @@ sequenceDiagram
 | Recurso | Usado por |
 |---|---|
 | D1 `vants-gateway-db` | `vants-ai-gateway` |
-| D1 `vants-db` (principal) | `vants`, `vantsbot`, `vants-integraciones`, `vants-functions`, `vants-faceit-webhook`, `vants-recursos`, `vants-clipper-cloud`, `vants-track` |
+| D1 `vants-db` (principal) | `vants`, `vantsbot`, `vants-ai-gateway` (solo lectura, binding `VANTS_DB`: datos oficiales para la IA), `vants-integraciones`, `vants-functions`, `vants-faceit-webhook`, `vants-recursos`, `vants-clipper-cloud`, `vants-track` |
 | D1 `vants-logros-db` | `vants`, `vants-integraciones` |
 | D1 `vants-bus-db` | `vants-bus` |
 | D1 `vants-gateway-preview-db` | `vants-ai-gateway-preview` |
@@ -161,4 +161,7 @@ sequenceDiagram
 - [ ] **Fase 5:** decidir qué eventos del bus atiende el cron del gateway. Hoy el bus emite `ai.report_ready` y `tournament.dispute`, que no están en su lista permitida.
 - [ ] `bus.vants.cc` aparece en `VANTS_BUS_URL` (vantsbot, vants) pero **no está enrutado a ningún Worker**. Los service bindings funcionan; las llamadas por URL no.
 - [ ] `AGENTE_URL=https://vants-agent.vants.workers.dev` (vantsbot) apunta a un Worker que **no existe** en la cuenta.
-- [ ] La plantilla `wrangler.preview.toml.example` del bot apunta a Cloud Run (`…run.app`); la preview ahora corre en Workers.
+- [x] La plantilla `wrangler.preview.toml.example` del bot ya apunta a la preview en Workers.
+- [x] **Conocimiento de la web:** antes de responder, el gateway lee de `vants-db` los torneos, juegos, eventos, la temporada y las noticias, más una ficha oficial (membresías, precios, reglas y secciones de vants.cc). Cache de 5 min. Lo usan la web (ai.vants.cc) y `/ia` en Discord.
+- [x] **Respuesta de `/ia` garantizada:** el bot reemplaza el aviso "trabajando" por la respuesta completa en el mismo canal (solo la ve el jugador, con el token de la interacción) y manda una copia por privado.
+- [ ] **URGENTE: `DISCORD_BOT_TOKEN` de `vantsbot` es inválido (Discord responde 401 desde el 9 dic 2026).** El 8 dic se actualizó en `vants-integraciones` y `vants-track`, pero no en `vantsbot`. Sin él no salen los DM ni los avisos del bus a los canales (`logs`, `staff`…). Hay que pegar el token vigente en Cloudflare → Workers → vantsbot → Settings → Variables and Secrets.
