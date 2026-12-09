@@ -327,4 +327,67 @@ const prodEnv = {
   assert.notEqual((await r3.json()).status, 'queued');
 }
 
-console.log('OK: Production vants-ai-gateway + vants-ai console tests passed (all 8 suites)');
+// 9. Al terminar una mision de Discord, el gateway avisa a vantsbot para el DM del jugador
+{
+  const botCalls = [];
+  const env = {
+    ...prodEnv,
+    VANTS_BOT: {
+      async fetch(req) {
+        botCalls.push({ url: req.url, token: req.headers.get('x-vants-service-token'), body: await req.json() });
+        return new Response(JSON.stringify({ ok: true, dm: true }), { status: 200 });
+      },
+    },
+  };
+  const pending = [];
+  const r = await worker.fetch(
+    new Request('https://gateway.vants.cc/api/v1/missions', {
+      method: 'POST',
+      headers: {
+        'x-vants-service-token': 'test-internal-service-token-64',
+        'x-vants-caller': 'vantsbot',
+        'x-vants-actor-sub': 'discord:1532612429295521930',
+        'x-vants-service-role': 'staff',
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'discord_dm_notify_00001',
+        Prefer: 'respond-async',
+      },
+      body: JSON.stringify({ prompt: 'precios', sourceApp: 'discord' }),
+    }),
+    env,
+    { waitUntil: (p) => pending.push(p) },
+  );
+  const d = await r.json();
+  assert.equal(d.status, 'queued');
+  await Promise.all(pending);
+  assert.equal(botCalls.length, 1, 'Debe avisar al bot una sola vez');
+  const call = botCalls[0];
+  assert.equal(new URL(call.url).pathname, '/gateway/mision');
+  assert.equal(call.token, 'test-internal-service-token-64');
+  assert.equal(call.body.discordId, '1532612429295521930');
+  assert.equal(call.body.missionId, d.missionId);
+  assert.equal(call.body.status, 'completed');
+  assert.equal(call.body.prompt, 'precios');
+  assert.ok(call.body.deliverable.length > 0);
+  assert.ok(Array.isArray(call.body.agents) && call.body.agents.length > 0);
+  assert.ok(call.body.decisions.length > 0);
+
+  // Misiones de la web (JWT) no generan DM
+  const before = botCalls.length;
+  const now = Math.floor(Date.now() / 1000);
+  const jwt = signRs256({ iss: 'https://vants.cc', aud: 'https://api.vants.app', sub: 'vants|web_user', tenant_id: 'vants_org_main', role: 'platform_owner', iat: now - 5, exp: now + 300 });
+  const pend2 = [];
+  await worker.fetch(
+    new Request('https://gateway.vants.cc/api/v1/missions', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${jwt}`, 'Content-Type': 'application/json', 'Idempotency-Key': 'web_no_dm_000000001', Prefer: 'respond-async' },
+      body: JSON.stringify({ prompt: 'informe de crecimiento', sourceApp: 'web' }),
+    }),
+    env,
+    { waitUntil: (p) => pend2.push(p) },
+  );
+  await Promise.all(pend2);
+  assert.equal(botCalls.length, before);
+}
+
+console.log('OK: Production vants-ai-gateway + vants-ai console tests passed (all 9 suites)');

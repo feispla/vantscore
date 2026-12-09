@@ -364,6 +364,8 @@ async function planWithGemini({ prompt, targetAgent, game, language, sourceApp, 
     '{"selectedAgents":["growth"],"summary":"Resumen ejecutivo claro (max 300 chars)","deliverable":"Contenido final listo para publicar o ejecutar (max 700 chars)","proposedActions":[{"tool":"prepare_report","label":"Accion corta","argumentsObj":{},"risk":"low"}]}',
     'Agentes: scout, tactics, sponsor, community, platform_ops, intel, growth, tournament, creator, support.',
     'Herramientas: fetch_player_telemetry, calculate_sponsor_roi, benchmark_competitors, simulate_matchup_plan, prepare_report, draft_announcement, send_tournament_reminder, publish_clip, send_push_notification, publish_discord_alert, send_sponsor_pitch, ban_user.',
+    'NUNCA inventes correos, telefonos, precios, fechas ni enlaces. Si el usuario necesita contacto, precios o detalles oficiales, indicale que los consulte en https://vants.cc o con el staff en el Discord de VANTS.',
+    'Responde en el idioma del usuario, con tono cercano de esports, explicando los pasos de forma clara.',
   ].join(' ');
 
   const payload = JSON.stringify({
@@ -701,7 +703,11 @@ async function runMissionPipeline({ store, env, fetchImpl, actor, prompt, source
   if (asyncMode && typeof waitUntil === 'function') {
     await store.saveMissionAndIdem(keyHash, { ...baseMission, status: 'queued', summary: '', selectedAgents: [], updatedAt: nowIso });
     const job = executeMission({ store, env, fetchImpl, actor, prompt, sourceApp, targetAgent, game, language, dryRun, externalActionsEnabled, missionId, nowIso })
-      .then((r) => store.updateMission(missionId, { status: r.missionStatus, summary: r.missionSummary, selectedAgents: r.plan.selectedAgents, updatedAt: new Date().toISOString() }))
+      .then(async (r) => {
+        await store.updateMission(missionId, { status: r.missionStatus, summary: r.missionSummary, selectedAgents: r.plan.selectedAgents, updatedAt: new Date().toISOString() });
+        const dm = await notificarBotDiscord(env, { actor, missionId, prompt, traceId, result: r }).catch((e) => ({ sent: false, reason: String(e?.message || e).slice(0, 120) }));
+        if (dm.reason !== 'not_applicable') console.log(JSON.stringify({ msg: 'mission_discord_dm', missionId, traceId, ...dm }));
+      })
       .catch(async (err) => {
         console.error(JSON.stringify({ msg: 'mission_async_failed', missionId, traceId, error: String(err?.message || err).slice(0, 200) }));
         await store.updateMission(missionId, { status: 'failed', summary: 'Error interno procesando la mision.', selectedAgents: [], updatedAt: new Date().toISOString() }).catch(() => {});
@@ -738,6 +744,36 @@ async function runMissionPipeline({ store, env, fetchImpl, actor, prompt, source
       statusUrl,
     },
   };
+}
+
+// Envia el resultado de una mision de Discord a vantsbot (Service Binding VANTS_BOT) para que
+// se lo mande por privado al jugador. Nunca rompe la mision: los fallos solo se registran.
+async function notificarBotDiscord(env, { actor, missionId, prompt, traceId, result }) {
+  const m = String(actor?.subject || '').match(/^discord:(\d{5,32})$/);
+  const token = String(env.GATEWAY_SERVICE_TOKEN || '').trim();
+  if (actor?.authType !== 'service_token' || !m || !token || !env.VANTS_BOT || typeof env.VANTS_BOT.fetch !== 'function') {
+    return { sent: false, reason: 'not_applicable' };
+  }
+  const rejected = result.missionStatus === 'rejected';
+  const payload = {
+    missionId,
+    discordId: m[1],
+    status: result.missionStatus,
+    prompt: String(prompt || '').slice(0, 1000),
+    summary: rejected ? result.missionSummary : String(result.plan.summary || '').slice(0, 1000),
+    deliverable: rejected ? '' : String(result.plan.deliverable || '').slice(0, 3500),
+    agents: result.plan.selectedAgents || [],
+    decisions: (result.decisions || []).map((d) => ({ tool: d.tool, label: d.label, verdict: d.verdict, score: d.score, explanation: d.explanation })),
+    modelUsed: result.plan.modelUsed || null,
+    traceId,
+  };
+  const res = await env.VANTS_BOT.fetch(new Request('https://bot.vants.cc/gateway/mision', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-vants-service-token': token },
+    body: JSON.stringify(payload),
+  }));
+  const data = await res.json().catch(() => null);
+  return { sent: Boolean(res.ok && data?.ok), status: res.status, reason: data?.reason || null };
 }
 
 // Plan (Gemini) + Auto-Judge + ejecucion de acciones. Comun a modo sincrono y asincrono.
