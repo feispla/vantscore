@@ -15,6 +15,12 @@
       "binding": "GATEWAY_DB",
       "database_name": "vants-gateway-db",
       "database_id": "bb314366-f1bb-47b6-9b9c-1252adf9b17d"
+    },
+    {
+      // Base de la web (vants.cc). El gateway solo la LEE para responder con datos oficiales.
+      "binding": "VANTS_DB",
+      "database_name": "vants-db",
+      "database_id": "11e5d82c-307b-44ba-9682-501d8df593d3"
     }
   ],
   "services": [

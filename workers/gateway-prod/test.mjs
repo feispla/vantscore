@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { createProductionGatewayHandler } from './index.js';
 import { createVantsAiWorker } from './vants-ai-worker.js';
 
@@ -390,4 +391,86 @@ const prodEnv = {
   assert.equal(botCalls.length, before);
 }
 
-console.log('OK: Production vants-ai-gateway + vants-ai console tests passed (all 9 suites)');
+// 10. La IA responde con los DATOS OFICIALES de la web (vants-db) y no inventa precios
+{
+  const sql = new DatabaseSync(':memory:');
+  sql.exec(`
+    CREATE TABLE pt_games (slug TEXT, nombre TEXT, activo INTEGER, orden INTEGER);
+    CREATE TABLE pt_torneos (slug TEXT, nombre TEXT, game_slug TEXT, estado TEXT, region TEXT, prize_value REAL, prize_currency TEXT, fee REAL, max_teams INTEGER, starts_at TEXT, is_demo INTEGER);
+    CREATE TABLE integ_eventos (titulo TEXT, tipo TEXT, juego TEXT, empieza TEXT, url TEXT);
+    CREATE TABLE seasons (nombre TEXT, status TEXT);
+    CREATE TABLE pt_articulos (slug TEXT, titulo TEXT, estado TEXT, is_demo INTEGER, publicado_at TEXT);
+    INSERT INTO pt_games VALUES ('cs2','Counter-Strike 2',1,1),('valorant','VALORANT',1,2),('lol','League of Legends',0,3);
+    INSERT INTO pt_torneos VALUES
+      ('a','Torneo Apertura CS2 · Circuito VANTS','cs2','upcoming','LATAM',NULL,'USD',0,8,NULL,0),
+      ('b','Torneo DEMO de pruebas','valorant','upcoming','LATAM',100,'USD',0,8,NULL,1),
+      ('c','Copa vieja','cs2','finished','LATAM',50,'USD',0,8,'2026-01-01',0);
+    INSERT INTO integ_eventos VALUES ('Noche de Custom Matches','directo','valorant','2026-11-19T05:56:00Z','https://discord.gg/ejemplo');
+    INSERT INTO seasons VALUES ('Temporada 1','active');
+    INSERT INTO pt_articulos VALUES ('x','Bienvenidos a VANTS GAMES','published',0,'2026-11-18T05:33:27Z'),('y','Borrador','draft',0,NULL);
+  `);
+  let consultas = 0;
+  let falla = false;
+  const VANTS_DB = {
+    prepare(q) {
+      consultas++;
+      if (falla) throw new Error('D1 caida');
+      return { all: async () => ({ results: sql.prepare(q).all() }) };
+    },
+  };
+  const instrucciones = [];
+  const capturaFetch = async (url, init) => {
+    if (String(url).includes('generativelanguage.googleapis.com')) {
+      instrucciones.push(JSON.parse(init.body).systemInstruction.parts[0].text);
+    }
+    return fakeFetch(url, init);
+  };
+  const w = createProductionGatewayHandler(null, capturaFetch);
+  const mision = (envX, key) => w.fetch(
+    new Request('https://gateway.vants.cc/api/v1/missions', {
+      method: 'POST',
+      headers: {
+        'x-vants-service-token': 'test-internal-service-token-64',
+        'x-vants-caller': 'vantsbot',
+        'x-vants-actor-sub': 'discord:1532612429295521930',
+        'Content-Type': 'application/json',
+        'Idempotency-Key': key,
+      },
+      body: JSON.stringify({ prompt: 'cuanto cuesta la membresia PRO y que torneos hay?', sourceApp: 'discord' }),
+    }),
+    envX,
+  );
+  const envDb = { ...prodEnv, VANTS_DB };
+  assert.equal((await mision(envDb, 'conocimiento_web_0001')).status < 300, true);
+  const ins = instrucciones[0];
+  assert.match(ins, /DATOS OFICIALES DE VANTS/);
+  assert.match(ins, /Precios de las membresias: POR ANUNCIAR/);
+  assert.match(ins, /https:\/\/vants\.cc\/membresias/);
+  assert.match(ins, /Torneo Apertura CS2 · Circuito VANTS \(cs2, LATAM, estado upcoming, 8 equipos max, inscripcion gratis, premio por anunciar, inicio fecha por anunciar\)/);
+  assert.doesNotMatch(ins, /DEMO de pruebas/, 'los torneos demo no se cuentan como reales');
+  assert.doesNotMatch(ins, /Copa vieja/, 'los torneos terminados no salen como abiertos');
+  assert.match(ins, /Juegos activos en la web: Counter-Strike 2, VALORANT\./);
+  assert.match(ins, /Temporada actual: Temporada 1\./);
+  assert.match(ins, /Noche de Custom Matches/);
+  assert.match(ins, /Bienvenidos a VANTS GAMES/);
+  assert.doesNotMatch(ins, /Borrador/);
+
+  // Cache de 5 min: la segunda mision no vuelve a consultar la base
+  const antes = consultas;
+  await mision(envDb, 'conocimiento_web_0002');
+  assert.equal(consultas, antes);
+  assert.equal(instrucciones[1], ins);
+
+  // Si vants-db falla, la IA sigue respondiendo con la ficha oficial fija
+  falla = true;
+  const envCaida = { ...prodEnv, VANTS_DB: { prepare: VANTS_DB.prepare } };
+  assert.equal((await mision(envCaida, 'conocimiento_web_0003')).status < 300, true);
+  assert.match(instrucciones[2], /Precios de las membresias: POR ANUNCIAR/);
+  assert.match(instrucciones[2], /no hay torneos abiertos publicados/);
+
+  // Sin binding: solo la ficha fija
+  await mision(prodEnv, 'conocimiento_web_0004');
+  assert.match(instrucciones[3], /Codigo de conducta/);
+}
+
+console.log('OK: Production vants-ai-gateway + vants-ai console tests passed (all 10 suites)');
