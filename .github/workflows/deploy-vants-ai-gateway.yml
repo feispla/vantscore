@@ -1,0 +1,40 @@
+name: Deploy VANTS AI Gateway (Cloudflare Worker · gateway.vants.cc)
+
+# Despliegue automático del Worker `vants-ai-gateway` (motor de arranque de VANTS AI).
+# Solo se ejecuta cuando cambia el código del gateway. Si los tests fallan, NO despliega.
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'workers/gateway-prod/**'
+      - '.github/workflows/deploy-vants-ai-gateway.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-vants-ai-gateway
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: 8f2424e95fec4860e19257226f209fbc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Sintaxis y tests del gateway
+        working-directory: workers/gateway-prod
+        run: |
+          node --check index.js
+          node test.mjs
+
+      - name: Desplegar Worker vants-ai-gateway en Cloudflare
+        working-directory: workers/gateway-prod
+        run: npx -y wrangler@4 deploy --config wrangler.jsonc

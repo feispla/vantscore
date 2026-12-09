@@ -6,6 +6,8 @@ Plataforma multi-agente de 4 capas para operaciones competitivas de esports cons
 
 ## Arquitectura del Proyecto
 
+> 🧠 **Mapa del cerebro VANTS** (gateway + vantsbot y todos los Workers y dominios de Cloudflare): [docs/CEREBRO-VANTS.md](./docs/CEREBRO-VANTS.md)
+
 - **Capa 1 — Seguridad y Acceso (`src/firebase.ts`, `firestore.rules`)**: Inicio de sesión con Google (Firebase Auth), protección con Firebase App Check (`ReCaptchaEnterpriseProvider`) y reglas de seguridad de Firestore con control de acceso por rol y organización.
 - **Capa 2 — Router Orquestador (`src/services/vantsFirebaseAi.ts`, `server.ts`)**: Clasificación JSON estricta de órdenes operativas y enrutamiento automático al agente especializado con respaldo multi-modelo.
 - **Capa 3 — Agentes y Herramientas (`ScoutAgent`, `SponsorAgent`, `CommunityAgent`)**: Consulta de telemetría competitiva, cálculo de ROI/EMV para patrocinadores y redacción bilingüe (ES/EN) con webhook opcional a Discord.

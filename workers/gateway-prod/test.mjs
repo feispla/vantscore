@@ -24,15 +24,13 @@ const fakeBusBinding = {
       return new Response(JSON.stringify({ ok: true, id: busPublished.length }), { status: 201 });
     }
     if (req.method === 'GET' && u.pathname === '/events') {
-      return new Response(
-        JSON.stringify({
-          events: [
-            { id: 101, project: 'vants-gateway', type: 'player.registered', data: { ignoreLoop: true } },
-            { id: 102, project: 'vants-web', type: 'player.registered', data: { handle: 'FE1SS', game: 'valorant' } },
-          ],
-        }),
-        { status: 200 },
-      );
+      // Igual que el vants-bus real: IDs ULID de texto, campo `source` y filtro `id > since`.
+      const all = [
+        { id: 'evt_01M8FM3X6YGCXZ0KFAZRYJVZV7', source: 'vants-gateway', type: 'player.registered', data: { ignoreLoop: true } },
+        { id: 'evt_01M8FMXEDBR0MCYB2JKAEW7H9C', source: 'vants-web', type: 'player.registered', data: { handle: 'FE1SS', game: 'valorant' } },
+      ];
+      const since = u.searchParams.get('since') || '';
+      return new Response(JSON.stringify({ events: all.filter((e) => !since || e.id > since) }), { status: 200 });
     }
     return new Response('not found', { status: 404 });
   },
@@ -187,7 +185,11 @@ const prodEnv = {
 {
   const cronRes = await worker.scheduled({}, prodEnv);
   assert.equal(cronRes.processed, 1);
-  assert.equal(cronRes.cursor, 102);
+  assert.equal(cronRes.cursor, 'evt_01M8FMXEDBR0MCYB2JKAEW7H9C');
+  // El cursor ULID avanza: la siguiente pasada no relee ni reprocesa los mismos eventos.
+  const cronRes2 = await worker.scheduled({}, prodEnv);
+  assert.equal(cronRes2.processed, 0);
+  assert.equal(cronRes2.cursor, 'evt_01M8FMXEDBR0MCYB2JKAEW7H9C');
 }
 
 // 6. OWNER_EMAILS grants platform_owner via real RS256 email claim (no role claim in JWT) & vants-ai serves valid UI + strips cookies
@@ -255,4 +257,74 @@ const prodEnv = {
   assert.equal(sawCookie, null, 'Proxy must NEVER leak vants.cc cookies to vants-ai-gateway');
 }
 
-console.log('OK: Production vants-ai-gateway + vants-ai console tests passed (all 6 suites)');
+// 7. Fase 2: el token de servicio NUNCA concede platform_owner
+{
+  const svc = (extra = {}) => ({ 'x-vants-service-token': 'test-internal-service-token-64', 'x-vants-caller': 'vantsbot', ...extra });
+  const w1 = await (await worker.fetch(new Request('https://gateway.vants.cc/api/v1/whoami', { headers: svc() }), prodEnv)).json();
+  assert.equal(w1.role, 'player', 'Sin cabecera de rol, el servicio es player');
+  assert.equal(w1.authType, 'service_token');
+  const w2 = await (await worker.fetch(new Request('https://gateway.vants.cc/api/v1/whoami', { headers: svc({ 'x-vants-service-role': 'platform_owner' }) }), prodEnv)).json();
+  assert.equal(w2.role, 'org_owner', 'platform_owner por cabecera se rebaja a org_owner');
+  const w3 = await (await worker.fetch(new Request('https://gateway.vants.cc/api/v1/whoami', { headers: svc({ 'x-vants-service-role': 'staff' }) }), prodEnv)).json();
+  assert.equal(w3.role, 'org_owner');
+  const bad = await worker.fetch(new Request('https://gateway.vants.cc/api/v1/whoami', { headers: { 'x-vants-service-token': 'token-incorrecto' } }), prodEnv);
+  assert.equal(bad.status, 401);
+
+  // Un usuario normal de Discord (player) no puede publicar anuncios oficiales
+  const before = busPublished.length;
+  const r = await worker.fetch(
+    new Request('https://gateway.vants.cc/api/v1/missions', {
+      method: 'POST',
+      headers: { ...svc(), 'Content-Type': 'application/json', 'Idempotency-Key': 'discord_player_publish_0001' },
+      body: JSON.stringify({ prompt: 'Publica anuncio oficial en Discord', sourceApp: 'discord' }),
+    }),
+    prodEnv,
+  );
+  const d = await r.json();
+  assert.equal(d.status, 'rejected');
+  assert.equal(busPublished.length, before, 'Un player via bot NUNCA publica en el bus');
+}
+
+// 8. Fase 3: Prefer: respond-async responde 'queued' al instante y completa en segundo plano
+{
+  const pending = [];
+  const ctx = { waitUntil: (p) => pending.push(p) };
+  const headers = {
+    'x-vants-service-token': 'test-internal-service-token-64',
+    'x-vants-caller': 'vantsbot',
+    'x-vants-service-role': 'staff',
+    'Content-Type': 'application/json',
+    'Idempotency-Key': 'discord_async_mission_0001',
+    Prefer: 'respond-async',
+  };
+  const body = JSON.stringify({ prompt: 'Prepara un informe de crecimiento de la comunidad', sourceApp: 'discord' });
+  const r = await worker.fetch(new Request('https://gateway.vants.cc/api/v1/missions', { method: 'POST', headers, body }), prodEnv, ctx);
+  assert.equal(r.status, 202);
+  const d = await r.json();
+  assert.equal(d.status, 'queued');
+  assert.equal(d.async, true);
+  assert.equal(pending.length, 1, 'El trabajo debe ir a ctx.waitUntil');
+
+  await Promise.all(pending);
+  const g = await worker.fetch(new Request(`https://gateway.vants.cc${d.statusUrl}`, { headers }), prodEnv);
+  const m = await g.json();
+  assert.equal(m.status, 'completed');
+  assert.ok(m.summary && m.summary.length > 0);
+
+  // Reintento con la misma Idempotency-Key: no crea otra mision ni reprocesa
+  const pending2 = [];
+  const r2 = await worker.fetch(new Request('https://gateway.vants.cc/api/v1/missions', { method: 'POST', headers, body }), prodEnv, { waitUntil: (p) => pending2.push(p) });
+  const d2 = await r2.json();
+  assert.equal(d2.missionId, d.missionId);
+  assert.equal(d2.replayed, true);
+  assert.equal(pending2.length, 0);
+
+  // Sin ctx (p. ej. llamada interna) cae a modo sincrono como antes
+  const r3 = await worker.fetch(
+    new Request('https://gateway.vants.cc/api/v1/missions', { method: 'POST', headers: { ...headers, 'Idempotency-Key': 'discord_async_noctx_0001' }, body }),
+    prodEnv,
+  );
+  assert.notEqual((await r3.json()).status, 'queued');
+}
+
+console.log('OK: Production vants-ai-gateway + vants-ai console tests passed (all 8 suites)');

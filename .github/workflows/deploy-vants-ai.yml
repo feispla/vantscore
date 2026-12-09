@@ -32,6 +32,10 @@ jobs:
       - name: Tests
         run: npm test
 
+      - name: Tests del gateway y la consola (workers/gateway-prod)
+        working-directory: workers/gateway-prod
+        run: node test.mjs
+
       - name: Compilar VANTS Core (Vite)
         env:
           VITE_RECAPTCHA_SITE_KEY: ${{ secrets.VITE_RECAPTCHA_SITE_KEY }}
