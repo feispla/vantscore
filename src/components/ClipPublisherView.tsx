@@ -72,11 +72,11 @@ export function ClipPublisherView({ onDownloadCode }: ClipPublisherViewProps) {
           downloadName: 'vants_clipper_patch.py',
           language: 'python',
           code: generateVantsClipperPatchPy(config),
-          note: 'Conecta subir_tiktok_video() justo después de subir_youtube_short() en procesar_clip() y añade --publicar-archivo para banter.',
+          note: 'Conecta subir_tiktok_video() justo después de subir_youtube_short() en procesar_clip() y añade --publicar-archivo para VANTS PC.',
         };
       case 'banterMain':
         return {
-          filename: 'banter/apps/desktop/main-publish-patch.js',
+          filename: 'VANTS-desktop/apps/desktop/main-publish-patch.js',
           downloadName: 'main-publish-patch.js',
           language: 'javascript',
           code: generateBanterDesktopMainPatchJs(),
@@ -84,7 +84,7 @@ export function ClipPublisherView({ onDownloadCode }: ClipPublisherViewProps) {
         };
       case 'banterPreload':
         return {
-          filename: 'banter/apps/desktop/preload-publish-patch.js',
+          filename: 'VANTS-desktop/apps/desktop/preload-publish-patch.js',
           downloadName: 'preload-publish-patch.js',
           language: 'javascript',
           code: generateBanterPreloadPatchJs(),
@@ -92,7 +92,7 @@ export function ClipPublisherView({ onDownloadCode }: ClipPublisherViewProps) {
         };
       case 'banterUi':
         return {
-          filename: 'banter/apps/web/src/App-publish-snippet.tsx',
+          filename: 'VANTS-desktop/apps/web/src/App-publish-snippet.tsx',
           downloadName: 'App-publish-snippet.tsx',
           language: 'tsx',
           code: generateBanterUiPublishSnippetTsx(),
@@ -132,7 +132,7 @@ export function ClipPublisherView({ onDownloadCode }: ClipPublisherViewProps) {
         <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-5">
           <div className="space-y-2 max-w-2xl">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500">
-              <span>VANTSGAMES/banter</span>
+              <span>VANTSGAMES/VANTS-desktop</span>
               <span aria-hidden="true">+</span>
               <span>VANTSGAMES/VANTS-Clipper</span>
               <span aria-hidden="true">·</span>
@@ -142,7 +142,7 @@ export function ClipPublisherView({ onDownloadCode }: ClipPublisherViewProps) {
               Publicación automática de clips (YouTube Shorts + TikTok)
             </h1>
             <p className="text-[15px] text-slate-600 leading-relaxed">
-              Auditoría real de tus repositorios <code className="px-1.5 py-0.5 text-xs font-mono bg-slate-100 text-slate-800 rounded">banter</code> y{' '}
+              Auditoría real de tus repositorios <code className="px-1.5 py-0.5 text-xs font-mono bg-slate-100 text-slate-800 rounded">VANTS-desktop</code> y{' '}
               <code className="px-1.5 py-0.5 text-xs font-mono bg-slate-100 text-slate-800 rounded">VANTS-Clipper</code>, más el módulo completo que faltaba para publicar en TikTok (Content Posting API v2) y disparar la subida desde tu app PC <code className="px-1.5 py-0.5 text-xs font-mono bg-slate-100 text-slate-800 rounded">VANTS.exe</code>.
             </p>
           </div>
@@ -182,7 +182,7 @@ export function ClipPublisherView({ onDownloadCode }: ClipPublisherViewProps) {
           <div className="p-4 rounded-lg border border-slate-200 bg-slate-50/70 space-y-1.5">
             <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900">
               <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" aria-hidden="true" />
-              <span>banter (VANTS.exe) solo listaba clips</span>
+              <span>VANTS PC (VANTS.exe) solo listaba clips</span>
             </div>
             <p className="text-xs text-slate-600 leading-relaxed">
               Solo escaneaba y abría archivos locales. Los parches IPC (<code className="font-mono">main.js</code> / <code className="font-mono">preload.js</code> / <code className="font-mono">App.tsx</code>) conectan <code className="font-mono">VANTS.exe</code> con <code className="font-mono">VANTS-Clipper</code> para subir con 1 clic o en automático.
@@ -196,7 +196,7 @@ export function ClipPublisherView({ onDownloadCode }: ClipPublisherViewProps) {
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div className="space-y-1">
             <h2 className="text-lg font-semibold text-slate-900">
-              Parches listos para VANTS-Clipper y banter (6 archivos)
+              Parches listos para VANTS-Clipper y VANTS-desktop (6 archivos)
             </h2>
             <p className="text-xs text-slate-500">
               Ajusta privacidad y puerto OAuth abajo: el código de los 6 archivos y el paquete <code className="font-mono">.zip</code> se actualizan al instante.
@@ -298,9 +298,9 @@ export function ClipPublisherView({ onDownloadCode }: ClipPublisherViewProps) {
             [
               { id: 'tiktok', label: '1. tiktok_uploader.py' },
               { id: 'clipperPatch', label: '2. vants_clipper_patch.py' },
-              { id: 'banterMain', label: '3. banter/main.js' },
-              { id: 'banterPreload', label: '4. banter/preload.js' },
-              { id: 'banterUi', label: '5. banter/App.tsx' },
+              { id: 'banterMain', label: '3. VANTS-desktop/main.js' },
+              { id: 'banterPreload', label: '4. VANTS-desktop/preload.js' },
+              { id: 'banterUi', label: '5. VANTS-desktop/App.tsx' },
               { id: 'readme', label: '6. README-INTEGRACION.md' },
             ] as Array<{ id: ClipFileTab; label: string }>
           ).map((tab) => {

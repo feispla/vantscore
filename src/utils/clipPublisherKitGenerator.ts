@@ -322,7 +322,7 @@ export function generateVantsClipperPatchPy(cfg: ClipPublisherConfig = DEFAULT_C
 # PARCHE PARA VANTSGAMES/VANTS-Clipper/vants_clipper.py
 # 1) Importa subir_tiktok_video desde tiktok_uploader.py
 # 2) Conecta TikTok dentro de procesar_clip() junto a subir_youtube_short()
-# 3) Agrega --publicar-archivo "<ruta>" para que la app PC (banter) pueda
+# 3) Agrega --publicar-archivo "<ruta>" para que la app VANTS PC pueda
 #    publicar un clip puntual con 1 clic o activar auto-publicación.
 # ============================================================================
 
@@ -384,7 +384,7 @@ def procesar_clip_con_tiktok(origen: Path, cfg: dict[str, Any], estado: dict[str
     return registro
 
 
-# --- En main(), agrega soporte CLI para banter (VANTS.exe) ---
+# --- En main(), agrega soporte CLI para VANTS PC (VANTS.exe) ---
 # parser.add_argument("--publicar-archivo", type=str, help="Convierte y publica un clip específico en YouTube + TikTok")
 # parser.add_argument("--solo", choices=["ambos", "youtube", "tiktok"], default="ambos")
 #
@@ -402,7 +402,7 @@ def procesar_clip_con_tiktok(origen: Path, cfg: dict[str, Any], estado: dict[str
 
 export function generateBanterDesktopMainPatchJs(): string {
   return `// ============================================================================
-// PARCHE PARA VANTSGAMES/banter/apps/desktop/main.js
+// PARCHE PARA VANTSGAMES/VANTS-desktop/apps/desktop/main.js
 // Agrega publicación 1-clic (YouTube Shorts + TikTok) y modo auto-publicación
 // invocando VANTS-Clipper de forma segura (spawn sin shell + validación de ruta).
 // ============================================================================
@@ -432,7 +432,7 @@ function isInsideAllowedRoots(targetPath) {
   });
 }
 
-// 1) Publicar un clip específico en YouTube Shorts y/o TikTok desde la UI de banter
+// 1) Publicar un clip específico en YouTube Shorts y/o TikTok desde la UI de VANTS PC
 ipcMain.handle('vants:publish-clip', async (_evt, payload) => {
   const filePath = String(payload?.filePath || '');
   const target = ['ambos', 'youtube', 'tiktok'].includes(payload?.target)
@@ -495,7 +495,7 @@ ipcMain.handle('vants:set-auto-publish', (_evt, enabled) => {
 
 export function generateBanterPreloadPatchJs(): string {
   return `// ============================================================================
-// PARCHE PARA VANTSGAMES/banter/apps/desktop/preload.js
+// PARCHE PARA VANTSGAMES/VANTS-desktop/apps/desktop/preload.js
 // Agrega dentro de contextBridge.exposeInMainWorld('vantsDesktop', { ... }):
 // ============================================================================
 
@@ -512,7 +512,7 @@ setAutoPublish: (enabled) =>
 
 export function generateBanterUiPublishSnippetTsx(): string {
   return `// ============================================================================
-// PARCHE PARA VANTSGAMES/banter/apps/web/src/App.tsx
+// PARCHE PARA VANTSGAMES/VANTS-desktop/apps/web/src/App.tsx
 // 1) Agrega en VantsDesktopBridge (apps/web/src/lib/vantsApi.ts):
 //    publishClip?: (filePath: string, target?: "ambos" | "youtube" | "tiktok") => Promise<{
 //      ok: boolean;
@@ -562,15 +562,15 @@ const handlePublishLocalClip = async (
 }
 
 export function generateClipPublisherReadmeMd(cfg: ClipPublisherConfig = DEFAULT_CLIP_PUBLISHER_CONFIG): string {
-  return `# Kit VANTS Clipper + Banter (YouTube Shorts + TikTok)
+  return `# Kit VANTS Clipper + VANTS PC (YouTube Shorts + TikTok)
 
 Este paquete conecta tus dos repositorios reales:
 - \`VANTSGAMES/VANTS-Clipper\` (agente Python que detecta clips y convierte a 9:16)
-- \`VANTSGAMES/banter\` (app PC \`VANTS.exe\` en Electron)
+- \`VANTSGAMES/VANTS-desktop\` (app PC \`VANTS.exe\` en Electron)
 
 ## 1. Qué tenía cada repo antes de este parche
 - **VANTS-Clipper**: ya convertía a 9:16 con FFmpeg y subía a **YouTube Shorts** (\`subir_youtube_short\`), pero **no tenía implementación de subida a TikTok**.
-- **banter (VANTS.exe)**: solo listaba clips locales de Razer Cortex / Capturas de Windows y permitía abrirlos en el reproductor o Explorador, sin disparar subidas.
+- **VANTS PC (VANTS.exe)**: solo listaba clips locales de Razer Cortex / Capturas de Windows y permitía abrirlos en el reproductor o Explorador, sin disparar subidas.
 
 ## 2. Pasos de instalación (sin guardar secretos en Git)
 1. Copia \`tiktok_uploader.py\` en la raíz de \`VANTSGAMES/VANTS-Clipper/\`.
@@ -584,7 +584,7 @@ Este paquete conecta tus dos repositorios reales:
    setx CLIPPER_SECRET "tu_clipper_secret"
    \`\`\`
 5. Coloca \`yt_client_secret.json\` (OAuth Desktop App de Google Cloud con YouTube Data API v3 habilitada) en la carpeta de \`VANTS-Clipper\` (ignorado por \`.gitignore\`).
-6. Aplica los parches de \`banter\` (\`main.js\`, \`preload.js\` y \`App.tsx\`) para publicar con 1 clic o encender el modo **Auto-publicar al capturar**.
+6. Aplica los parches de \`VANTS-desktop\` (\`main.js\`, \`preload.js\` y \`App.tsx\`) para publicar con 1 clic o encender el modo **Auto-publicar al capturar**.
 
 ## 3. Nota importante de TikTok
 Mientras tu app de TikTok no haya pasado la auditoría pública, deja \`privacidad: "SELF_ONLY"\` (sube como borrador/privado a tu cuenta para que puedas revisarlo). Una vez aprobada, cambia a \`"PUBLIC_TO_EVERYONE"\`.
@@ -597,9 +597,9 @@ export function buildClipPublisherZipEntries(
   return [
     { path: 'VANTS-Clipper/tiktok_uploader.py', content: generateTiktokUploaderPy(cfg) },
     { path: 'VANTS-Clipper/vants_clipper_patch.py', content: generateVantsClipperPatchPy(cfg) },
-    { path: 'banter/apps/desktop/main-publish-patch.js', content: generateBanterDesktopMainPatchJs() },
-    { path: 'banter/apps/desktop/preload-publish-patch.js', content: generateBanterPreloadPatchJs() },
-    { path: 'banter/apps/web/src/App-publish-snippet.tsx', content: generateBanterUiPublishSnippetTsx() },
+    { path: 'VANTS-desktop/apps/desktop/main-publish-patch.js', content: generateBanterDesktopMainPatchJs() },
+    { path: 'VANTS-desktop/apps/desktop/preload-publish-patch.js', content: generateBanterPreloadPatchJs() },
+    { path: 'VANTS-desktop/apps/web/src/App-publish-snippet.tsx', content: generateBanterUiPublishSnippetTsx() },
     { path: 'README-INTEGRACION.md', content: generateClipPublisherReadmeMd(cfg) },
   ];
 }
@@ -637,7 +637,7 @@ export function simulateClipPipeline(input: ClipSimulationInput): ClipSimulation
     id: 'detect',
     stage: input.config.autoPublishOnCapture
       ? '1. Detección automática (Razer Cortex / Capturas)'
-      : '1. Selección manual en banter (VANTS.exe)',
+      : '1. Selección manual en VANTS PC (VANTS.exe)',
     status: 'ok',
     detail: `Archivo estable detectado: ${cleanFile} (${cleanGame})`,
   });
