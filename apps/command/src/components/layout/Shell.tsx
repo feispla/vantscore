@@ -7,6 +7,7 @@ import {
   Database,
   GitBranch,
   LayoutDashboard,
+  LogOut,
   Menu,
   Plug,
   Radio,
@@ -48,8 +49,10 @@ interface ShellProps {
   onNavigate: (id: NavRouteId) => void;
   health: SystemHealthResponse | null;
   actor: PreviewActor | null;
+  authMode: 'preview_fixture' | 'production_github';
   token: string;
   onTokenChange: (token: string) => void;
+  onLogout?: () => void;
   sseConnected: boolean;
   loading: boolean;
   onRefresh: () => void;
@@ -61,8 +64,10 @@ export function Shell({
   onNavigate,
   health,
   actor,
+  authMode,
   token,
   onTokenChange,
+  onLogout,
   sseConnected,
   loading,
   onRefresh,
@@ -71,6 +76,7 @@ export function Shell({
   const [mobileOpen, setMobileOpen] = useState(false);
   const current = NAV_ITEMS.find((n) => n.id === activeRoute) || NAV_ITEMS[0];
   const isOnline = health?.status === 'online';
+  const isProd = authMode === 'production_github' || health?.env === 'production';
 
   const sidebarContent = (
     <div className="flex h-full flex-col bg-[#0D0D0E] border-r border-white/[0.08]">
@@ -109,12 +115,18 @@ export function Shell({
             <span className="w-2 h-2 rounded-full" style={{ backgroundColor: isOnline ? '#28C781' : '#F0AE43' }} />
             {isOnline ? 'SYSTEM ONLINE' : 'CONNECTING...'}
           </span>
-          <span className="px-1.5 py-0.5 rounded bg-[#E52332]/15 text-[#E52332] border border-[#E52332]/30 text-[10px] font-bold">
-            PREVIEW
+          <span
+            className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${
+              isProd
+                ? 'bg-[#28C781]/15 text-[#28C781] border-[#28C781]/35'
+                : 'bg-[#E52332]/15 text-[#E52332] border-[#E52332]/30'
+            }`}
+          >
+            {isProd ? 'PROD LIVE' : 'PREVIEW'}
           </span>
         </div>
         <div className="mt-1.5 text-[10px] font-mono-tech text-[#929292] flex items-center justify-between">
-          <span>DRY_RUN=ON</span>
+          <span>{isProd ? 'GEMINI LIVE' : 'DRY_RUN=ON'}</span>
           <span>{health ? `${health.counts.activeAgents}/${health.counts.totalAgents} AGENTS` : '12 AGENTS'}</span>
         </div>
       </div>
@@ -165,13 +177,15 @@ export function Shell({
         </nav>
       </div>
 
-      {/* Footer isolation notice */}
+      {/* Footer environment badge */}
       <div className="p-3 border-t border-white/[0.08] bg-[#0A0A0B]">
         <div className="text-[10px] font-mono-tech text-[#929292] flex items-center justify-between">
-          <span>PR-0 ISOLATION</span>
-          <span className="text-[#28C781]">PROD SAFE</span>
+          <span>{isProd ? 'ZERO-TRUST OAUTH' : 'PR-0 ISOLATION'}</span>
+          <span className="text-[#28C781]">{isProd ? 'LIVE' : 'PROD SAFE'}</span>
         </div>
-        <div className="text-[10px] text-[#6E6E76] mt-0.5 truncate">DB: vants-gateway-preview-db</div>
+        <div className="text-[10px] text-[#6E6E76] mt-0.5 truncate">
+          DB: {isProd ? 'vants-gateway-db' : 'vants-gateway-preview-db'}
+        </div>
       </div>
     </div>
   );
@@ -222,19 +236,35 @@ export function Shell({
               </span>
             </div>
 
-            <select
-              aria-label="Rol de Preview"
-              value={token}
-              onChange={(e) => onTokenChange(e.target.value)}
-              className="cmd-input text-[11.5px] font-mono-tech px-2.5 py-1.5 max-w-[205px]"
-              title="Cambiar actor de Preview para probar RBAC (Owner / Operator / Player)"
-            >
-              {PREVIEW_TOKENS.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.label}
-                </option>
-              ))}
-            </select>
+            {isProd ? (
+              <div className="flex items-center gap-2">
+                {actor && (
+                  <span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-white/[0.08] bg-[#111111] font-mono-tech text-[11px] text-[#F5F5F5]">
+                    @{actor.login || actor.subject}
+                  </span>
+                )}
+                {onLogout && (
+                  <button type="button" onClick={onLogout} className="cmd-btn !px-2.5 !py-1.5" title="Cerrar sesión GitHub">
+                    <LogOut className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Salir</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              <select
+                aria-label="Rol de Preview"
+                value={token}
+                onChange={(e) => onTokenChange(e.target.value)}
+                className="cmd-input text-[11.5px] font-mono-tech px-2.5 py-1.5 max-w-[205px]"
+                title="Cambiar actor de Preview para probar RBAC (Owner / Operator / Player)"
+              >
+                {PREVIEW_TOKENS.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.label}
+                  </option>
+                ))}
+              </select>
+            )}
 
             <button
               type="button"
@@ -249,16 +279,20 @@ export function Shell({
           </div>
         </header>
 
-        {/* Isolation reminder strip for Preview */}
+        {/* Environment reminder strip */}
         {actor && (
           <div className="px-4 lg:px-6 py-1.5 bg-[#111111] border-b border-white/[0.06] flex items-center justify-between gap-2 text-[11px] font-mono-tech text-[#929292] flex-wrap">
             <span>
-              ACTOR: <strong className="text-[#F5F5F5]">@{actor.login}</strong> · ROLE:{' '}
+              ACTOR: <strong className="text-[#F5F5F5]">@{actor.login || actor.subject}</strong> · ROLE:{' '}
               <strong className={actor.role === 'platform_owner' ? 'text-[#28C781]' : actor.role === 'org_owner' ? 'text-[#F0AE43]' : 'text-[#929292]'}>
                 {actor.role.toUpperCase()}
               </strong>
             </span>
-            <span>PREVIEW AISLADO · DRY_RUN=TRUE · EXTERNAL_ACTIONS=FALSE · CERO IMPACTO EN PRODUCCIÓN</span>
+            <span>
+              {isProd
+                ? 'PRODUCCIÓN EN VIVO · GITHUB OAUTH + GEMINI + VANTS-BUS + DISCORD · POLÍTICA A0–A4'
+                : 'PREVIEW AISLADO · DRY_RUN=TRUE · EXTERNAL_ACTIONS=FALSE · CERO IMPACTO EN PRODUCCIÓN'}
+            </span>
           </div>
         )}
 

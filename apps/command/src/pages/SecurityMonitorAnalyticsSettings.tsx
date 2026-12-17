@@ -416,18 +416,23 @@ export function AnalyticsView({ analytics }: { analytics: AnalyticsOverviewRespo
 export function SystemSettings({
   actor,
   health,
+  authMode,
   token,
   api,
   onTokenChange,
+  onLogout,
   onRefresh,
 }: {
   actor: PreviewActor | null;
   health: SystemHealthResponse | null;
+  authMode: 'preview_fixture' | 'production_github';
   token: string;
   api: ReturnType<typeof createCommandApi>;
   onTokenChange: (t: string) => void;
+  onLogout?: () => void;
   onRefresh: () => Promise<void>;
 }) {
+  const isProd = authMode === 'production_github' || health?.env === 'production';
   const gov = health?.governance || actor?.governance;
   const [dailyBudgetUsd, setDailyBudgetUsd] = useState(gov?.dailyBudgetUsd ?? 5);
   const [maxTokensPerMission, setMaxTokensPerMission] = useState(gov?.maxTokensPerMission ?? 12000);
@@ -473,36 +478,61 @@ export function SystemSettings({
     <div className="space-y-4">
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <section className="cmd-panel p-4 space-y-3">
-          <h2 className="text-[13px] font-semibold uppercase tracking-[0.08em]">Entorno y Aislamiento (PR-0)</h2>
+          <h2 className="text-[13px] font-semibold uppercase tracking-[0.08em]">
+            {isProd ? 'Entorno de Producción (Live)' : 'Entorno y Aislamiento (PR-0)'}
+          </h2>
           <div className="space-y-2 font-mono-tech text-[12px]">
             <div className="cmd-elevated p-2.5 flex justify-between"><span className="text-[#929292]">MARCA VISIBLE</span><span>VANTS.AI.CC · VANTS COMMAND</span></div>
-            <div className="cmd-elevated p-2.5 flex justify-between"><span className="text-[#929292]">DOMINIO PREVIEW</span><span>vants-command-preview.vants.workers.dev</span></div>
-            <div className="cmd-elevated p-2.5 flex justify-between"><span className="text-[#929292]">DOMINIO PRODUCCIÓN</span><span>ai.vants.cc (intacto)</span></div>
-            <div className="cmd-elevated p-2.5 flex justify-between"><span className="text-[#929292]">MCP PRODUCCIÓN</span><span>gateway.vants.cc/mcp</span></div>
-            <div className="cmd-elevated p-2.5 flex justify-between"><span className="text-[#929292]">APP_ENV / DRY_RUN</span><span className="text-[#28C781]">{health?.env || 'preview'} · {String(health?.dryRun ?? true)}</span></div>
-            <div className="cmd-elevated p-2.5 flex justify-between"><span className="text-[#929292]">ALMACENAMIENTO</span><span>D1 (20 tablas) · KV · R2</span></div>
+            <div className="cmd-elevated p-2.5 flex justify-between"><span className="text-[#929292]">CONSOLA ACTIVA</span><span>{isProd ? 'ai.vants.cc' : 'vants-command-preview.vants.workers.dev'}</span></div>
+            <div className="cmd-elevated p-2.5 flex justify-between"><span className="text-[#929292]">GATEWAY / MCP</span><span>gateway.vants.cc/mcp</span></div>
+            <div className="cmd-elevated p-2.5 flex justify-between"><span className="text-[#929292]">APP_ENV / DRY_RUN</span><span className="text-[#28C781]">{health?.env || (isProd ? 'production' : 'preview')} · {String(health?.dryRun ?? !isProd)}</span></div>
+            <div className="cmd-elevated p-2.5 flex justify-between"><span className="text-[#929292]">ALMACENAMIENTO</span><span>{isProd ? 'vants-gateway-db · COMMAND_KV · COMMAND_R2' : 'vants-gateway-preview-db · PREVIEW_KV · PREVIEW_R2'}</span></div>
           </div>
         </section>
 
         <section className="cmd-panel p-4 space-y-3">
-          <h2 className="text-[13px] font-semibold uppercase tracking-[0.08em]">Control de Sesión RBAC (Preview)</h2>
-          <p className="text-[12px] text-[#929292]">
-            Alterna el actor activo para validar <span className="font-mono-tech">403</span>, límites A0–A4 y aprobaciones HITL en vivo sin tocar producción.
-          </p>
-          <div className="space-y-2">
-            {PREVIEW_TOKENS.map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => onTokenChange(t.id)}
-                className={`w-full cmd-elevated p-3 text-left flex items-center justify-between cursor-pointer ${token === t.id ? '!border-[#E52332]' : ''}`}
-              >
-                <span className="font-mono-tech text-[12px]">{t.label}</span>
-                {token === t.id && <span className="font-mono-tech text-[10px] text-[#E52332] font-bold">ACTIVO</span>}
-              </button>
-            ))}
-          </div>
-          {actor && <div className="cmd-elevated p-3 font-mono-tech text-[11px] text-[#929292]">PERMISOS: {actor.permissions.join(', ')}</div>}
+          <h2 className="text-[13px] font-semibold uppercase tracking-[0.08em]">
+            {isProd ? 'Sesión GitHub OAuth (Zero-Trust)' : 'Control de Sesión RBAC (Preview)'}
+          </h2>
+          {isProd ? (
+            <div className="space-y-2.5">
+              <p className="text-[12px] text-[#929292]">
+                Autenticado mediante <strong>Vants OAuth</strong> (GitHub OAuth 2.0 + PKCE + cookie HttpOnly firmada). Los tokens de prueba están deshabilitados en producción.
+              </p>
+              {actor && (
+                <div className="cmd-elevated p-3 space-y-1 font-mono-tech text-[11.5px]">
+                  <div>USUARIO: <strong className="text-[#F5F5F5]">@{actor.login || actor.subject}</strong></div>
+                  <div>ROL: <strong className="text-[#28C781]">{actor.role}</strong> · TENANT: {actor.tenantId}</div>
+                  <div className="text-[#929292]">PERMISOS: {(actor.permissions || []).join(', ')}</div>
+                </div>
+              )}
+              {onLogout && (
+                <button type="button" onClick={onLogout} className="cmd-btn cmd-btn-danger">
+                  <LogOut className="w-3.5 h-3.5" /> Cerrar sesión de ai.vants.cc
+                </button>
+              )}
+            </div>
+          ) : (
+            <>
+              <p className="text-[12px] text-[#929292]">
+                Alterna el actor activo para validar <span className="font-mono-tech">403</span>, límites A0–A4 y aprobaciones HITL en vivo sin tocar producción.
+              </p>
+              <div className="space-y-2">
+                {PREVIEW_TOKENS.map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => onTokenChange(t.id)}
+                    className={`w-full cmd-elevated p-3 text-left flex items-center justify-between cursor-pointer ${token === t.id ? '!border-[#E52332]' : ''}`}
+                  >
+                    <span className="font-mono-tech text-[12px]">{t.label}</span>
+                    {token === t.id && <span className="font-mono-tech text-[10px] text-[#E52332] font-bold">ACTIVO</span>}
+                  </button>
+                ))}
+              </div>
+              {actor && <div className="cmd-elevated p-3 font-mono-tech text-[11px] text-[#929292]">PERMISOS: {(actor.permissions || []).join(', ')}</div>}
+            </>
+          )}
         </section>
       </div>
 

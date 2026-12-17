@@ -767,4 +767,58 @@ const prodEnv = {
   assert.ok(dList.result.structuredContent.missions.length >= 1);
 }
 
-console.log('OK: Production vants-ai-gateway + vants-ai console tests passed (all 13 suites)');
+// 14. Production VANTS.AI.CC Command Center (12 agents + /api/* proxy + KV/R2/Workflows/Memory/Analytics/SSE)
+{
+  const sessionSecret = 'vants_test_cmd_prod_secret_9876543210';
+  const now = Math.floor(Date.now() / 1000);
+  const ownerJwt = signRs256({
+    iss: 'https://vants.cc',
+    aud: 'https://api.vants.app',
+    sub: 'vants|feispla_cmd',
+    tenant_id: 'vants_org_main',
+    role: 'platform_owner',
+    iat: now - 5,
+    exp: now + 300,
+  });
+  const hdr = { Authorization: `Bearer ${ownerJwt}`, 'Content-Type': 'application/json' };
+  const cmdEnv = { ...prodEnv, GITHUB_SESSION_SECRET: sessionSecret };
+
+  const agRes = await (await worker.fetch(new Request('https://gateway.vants.cc/api/v1/agents', { headers: hdr }), cmdEnv)).json();
+  assert.equal(agRes.agents.length, 12);
+  assert.ok(agRes.agents.some((a) => a.id === 'dev' && a.label === 'DevAgent'));
+  assert.ok(agRes.agents.some((a) => a.id === 'security' && a.label === 'SecurityAgent'));
+
+  const hRes = await (await worker.fetch(new Request('https://gateway.vants.cc/api/v1/system/health', { headers: hdr }), cmdEnv)).json();
+  assert.equal(hRes.status, 'online');
+  assert.equal(hRes.counts.totalAgents, 12);
+
+  const wfRes = await (await worker.fetch(new Request('https://gateway.vants.cc/api/v1/workflows', { headers: hdr }), cmdEnv)).json();
+  assert.ok(wfRes.workflows.length >= 3);
+
+  const tickRes = await (await worker.fetch(new Request('https://gateway.vants.cc/api/v1/scheduler/tick', { method: 'POST', headers: hdr }), cmdEnv)).json();
+  assert.equal(tickRes.ok, true);
+  assert.equal(tickRes.heartbeatsRefreshed, 12);
+
+  const memRes = await (await worker.fetch(new Request('https://gateway.vants.cc/api/v1/memory/search', { headers: hdr }), cmdEnv)).json();
+  assert.ok(memRes.entries.length >= 2);
+
+  const grRes = await (await worker.fetch(new Request('https://gateway.vants.cc/api/v1/orchestrator/graph', { headers: hdr }), cmdEnv)).json();
+  assert.equal(grRes.nodes.length, 13);
+
+  const anRes = await (await worker.fetch(new Request('https://gateway.vants.cc/api/v1/analytics/overview', { headers: hdr }), cmdEnv)).json();
+  assert.equal(anRes.byAgent.length, 12);
+
+  const sseRes = await worker.fetch(new Request('https://gateway.vants.cc/api/v1/events/stream', { headers: hdr }), cmdEnv);
+  assert.equal(sseRes.status, 200);
+  assert.match(await sseRes.text(), /event: connected/);
+
+  // Verify vants-ai proxies /api/v1/agents via Service Binding cleanly
+  const aiWorker = createVantsAiWorker();
+  const proxyAg = await aiWorker.fetch(new Request('https://ai.vants.cc/api/v1/agents', { headers: { Authorization: `Bearer ${ownerJwt}` } }), {
+    VANTS_GATEWAY: { fetch: (r) => worker.fetch(r, cmdEnv) },
+  });
+  assert.equal(proxyAg.status, 200);
+  assert.equal((await proxyAg.json()).agents.length, 12);
+}
+
+console.log('OK: Production vants-ai-gateway + vants-ai console tests passed (all 14 suites)');

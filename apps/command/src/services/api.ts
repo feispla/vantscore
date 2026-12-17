@@ -43,7 +43,7 @@ async function req<T>(token: string, path: string, init: RequestInit = {}): Prom
   if (init.body !== undefined && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  const res = await fetch(path, { ...init, headers });
+  const res = await fetch(path, { ...init, headers, credentials: 'same-origin' });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new ApiError(res.status, data?.code || `HTTP_${res.status}`, data?.message || `Request failed (${res.status})`);
@@ -86,6 +86,7 @@ export function createCommandApi(token: string) {
     getMissionArtifact: async (id: string, format: 'md' | 'json' = 'md') => {
       const res = await fetch(`/api/v1/missions/${id}/artifact?format=${format}`, {
         headers: token ? { Authorization: `Bearer ${token}` } : {},
+        credentials: 'same-origin',
       });
       if (!res.ok) throw new ApiError(res.status, `HTTP_${res.status}`, 'Artifact unavailable');
       return {

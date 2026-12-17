@@ -7,6 +7,12 @@
   "compatibility_date": "2026-09-22",
   "workers_dev": false,
   "routes": [{ "pattern": "ai.vants.cc", "custom_domain": true }],
+  "assets": {
+    "directory": "./workers/command-preview/public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/auth/*", "/api/*", "/gw/*", "/ai/gw/*", "/healthz", "/ai/healthz"]
+  },
   "services": [
     {
       "binding": "VANTS_GATEWAY",
