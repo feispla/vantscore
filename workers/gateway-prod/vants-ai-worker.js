@@ -238,7 +238,7 @@ async function proxyGateway(req, targetPath, search, env) {
     return json({ ok: false, error: 'GATEWAY_BINDING_MISSING' }, 503);
   }
   const h = new Headers();
-  for (const name of ['authorization', 'content-type', 'accept', 'idempotency-key', 'x-trace-id']) {
+  for (const name of ['authorization', 'content-type', 'accept', 'idempotency-key', 'x-trace-id', 'last-event-id', 'x-vants-signature', 'x-vants-timestamp', 'prefer']) {
     const val = req.headers.get(name);
     if (val) h.set(name, val);
   }
@@ -301,6 +301,9 @@ export function createVantsAiWorker(fetchImpl = fetch) {
         return json({ ok: true }, 200, { 'set-cookie': clear });
       }
 
+      if (p.startsWith('/api/')) {
+        return proxyGateway(req, p, url.search, env);
+      }
       if (p.startsWith('/ai/gw/')) {
         return proxyGateway(req, p.slice(6), url.search, env);
       }
@@ -312,9 +315,15 @@ export function createVantsAiWorker(fetchImpl = fetch) {
         return json({
           ok: true,
           service: 'vants-ai',
+          brand: 'VANTS.AI.CC',
           gatewayBound: Boolean(env.VANTS_GATEWAY),
+          assetsBound: Boolean(env.ASSETS),
           githubOAuthConfigured: isGitHubOAuthConfigured(env),
         });
+      }
+
+      if (env.ASSETS && typeof env.ASSETS.fetch === 'function') {
+        return env.ASSETS.fetch(req);
       }
 
       if (p === '/' || p === '/ai' || p === '/ai/' || p.startsWith('/ai/')) {

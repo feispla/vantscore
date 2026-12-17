@@ -1,8 +1,7 @@
 {
-  // Worker "vants-ai-gateway" (https://gateway.vants.cc): motor de arranque de VANTS AI.
-  // Valores copiados 1:1 de la configuración desplegada en Cloudflare (9 dic 2026).
-  // Los secretos (GATEWAY_SERVICE_TOKEN, GEMINI_API_KEY, OWNER_EMAILS, VANTS_BUS_SECRET)
-  // NO van aquí: viven en Cloudflare y `wrangler deploy` los conserva.
+  // Worker "vants-ai-gateway" (https://gateway.vants.cc): cerebro de producción de VANTS.AI.CC.
+  // Los secretos (GATEWAY_SERVICE_TOKEN, GEMINI_API_KEY, GITHUB_MARKETPLACE_WEBHOOK_SECRET,
+  // GITHUB_SESSION_SECRET, OWNER_EMAILS, VANTS_BUS_SECRET) viven en Cloudflare y `wrangler deploy` los conserva.
   "name": "vants-ai-gateway",
   "main": "index.js",
   "compatibility_date": "2026-09-22",
@@ -23,6 +22,18 @@
       "database_id": "11e5d82c-307b-44ba-9682-501d8df593d3"
     }
   ],
+  "kv_namespaces": [
+    {
+      "binding": "COMMAND_KV",
+      "id": "bc26967de95e44d2a335d9b6a3c43026"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "COMMAND_R2",
+      "bucket_name": "vants-command-prod-r2"
+    }
+  ],
   "services": [
     { "binding": "VANTS_BOT", "service": "vantsbot" },
     { "binding": "VANTS_BUS", "service": "vants-bus" },
@@ -33,6 +44,7 @@
     "APP_ENV": "production",
     "APPROVAL_MODE": "autonomous",
     "AUTH_MODE": "vants_jwks",
+    "BRAND_NAME": "VANTS.AI.CC",
     "DRY_RUN": "false",
     "EXTERNAL_ACTIONS_ENABLED": "true",
     "GEMINI_MODEL": "gemini-flash-lite-latest",

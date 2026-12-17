@@ -1,0 +1,49 @@
+{
+  // Worker aislado de Preview: VANTS.AI.CC Command Center (https://vants-command-preview.vants.workers.dev)
+  // PR-0 Preview Isolation: cero bindings de producción; D1, KV y R2 exclusivos de Preview + DRY_RUN=true.
+  "name": "vants-command-preview",
+  "main": "index.js",
+  "compatibility_date": "2026-12-16",
+  "workers_dev": true,
+  "routes": [{ "pattern": "preview.vants.cc", "custom_domain": true }],
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/healthz", "/readyz"]
+  },
+  "d1_databases": [
+    {
+      "binding": "PREVIEW_DB",
+      "database_name": "vants-gateway-preview-db",
+      "database_id": "90c61193-80d6-4665-bd5a-d478f75c45d0"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "PREVIEW_KV",
+      "id": "740bb79abdc940188a253f5da54f9656"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "PREVIEW_R2",
+      "bucket_name": "vants-command-preview-r2"
+    }
+  ],
+  // Nota: el handler scheduled() está implementado; en Workers Free (límite 5 crons/cuenta)
+  // el scheduler en Preview se dispara vía POST /api/v1/scheduler/tick para no consumir cuota de prod.
+  "vars": {
+    "APP_ENV": "preview",
+    "DRY_RUN": "true",
+    "EXTERNAL_ACTIONS_ENABLED": "false",
+    "PREVIEW_AUTH_MODE": "fixture",
+    "MODEL_PROVIDER": "deterministic",
+    "BRAND_NAME": "VANTS.AI.CC"
+  },
+  "observability": {
+    "enabled": true,
+    "logs": { "enabled": true, "head_sampling_rate": 1, "persist": true, "invocation_logs": true },
+    "traces": { "enabled": true, "head_sampling_rate": 1, "persist": true }
+  }
+}

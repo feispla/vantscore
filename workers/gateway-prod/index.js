@@ -17,24 +17,25 @@
  */
 
 import { verifyHmacToken } from './github-auth.js';
+import {
+  PROD_AGENTS,
+  PROD_AGENT_BY_ID,
+  buildMissionDeliverableMarkdown,
+  createProdCommandD1Store,
+  createProdCommandMemStore,
+  createRuntimeInfra,
+  enrichMissionForCommand,
+  estimateCostUsd,
+  handleCommandCenterRoute,
+  prodInfraEnv,
+} from './command-ext.js';
 
-const AGENTS = [
-  { id: 'scout', label: 'ScoutAgent', status: 'available', capabilities: ['scouting', 'telemetry', 'profiles'] },
-  { id: 'tactics', label: 'TacticsAgent', status: 'available', capabilities: ['maps', 'strategy', 'matchups'] },
-  { id: 'sponsor', label: 'SponsorAgent', status: 'available', capabilities: ['roi', 'emv', 'proposals'] },
-  { id: 'community', label: 'CommunityAgent', status: 'available', capabilities: ['moderation', 'announcements', 'welcome'] },
-  { id: 'platform_ops', label: 'PlatformOpsAgent', status: 'available', capabilities: ['health', 'diagnostics', 'issues'] },
-  { id: 'intel', label: 'IntelAgent', status: 'available', capabilities: ['benchmarks', 'market'] },
-  { id: 'growth', label: 'GrowthAgent', status: 'available', capabilities: ['onboarding', 'retention', 'wcau'] },
-  { id: 'tournament', label: 'TournamentAgent', status: 'available', capabilities: ['check-in', 'reminders', 'brackets'] },
-  { id: 'creator', label: 'CreatorAgent', status: 'available', capabilities: ['clips', 'metadata', 'subtitles'] },
-  { id: 'support', label: 'SupportAgent', status: 'available', capabilities: ['tickets', 'faq', 'triage'] },
-];
+const AGENTS = PROD_AGENTS;
 
 const ALLOWED_AGENT_IDS = new Set(AGENTS.map((a) => a.id));
-const ALLOWED_SOURCE_APPS = new Set(['web', 'desktop', 'android', 'discord', 'internal', 'mcp']);
+const ALLOWED_SOURCE_APPS = new Set(['command', 'web', 'desktop', 'android', 'discord', 'internal', 'mcp']);
 const FORBIDDEN_CLIENT_KEYS = new Set(['userRole', 'tenantId', 'organizationId', 'permissions', 'role', 'actorSub']);
-const ALLOWED_MISSION_KEYS = new Set(['prompt', 'sourceApp', 'targetAgent', 'game', 'language', 'context']);
+const ALLOWED_MISSION_KEYS = new Set(['prompt', 'objective', 'sourceApp', 'targetAgent', 'priority', 'game', 'language', 'context', 'simulateTimeoutOnce']);
 
 const A4_PROHIBITED = new Set(['manipulate_ranking', 'bypass_anticheat', 'exfiltrate_keys', 'exec_llm_code', 'mutate_prod_secrets', 'run_arbitrary_sql']);
 const A3_APPROVAL = new Set(['ban_user', 'modify_official_result', 'disqualify_team', 'issue_refund', 'publish_discord_alert', 'send_sponsor_pitch', 'deploy_production']);
@@ -413,6 +414,8 @@ function planDeterministic(prompt, targetAgent) {
   if (/anuncio|discord|comunidad|modera|publica/i.test(p)) agents.add('community');
   if (/ticket|soporte|disputa|reclamo|ayuda/i.test(p)) agents.add('support');
   if (/servicio|salud|deploy|error|latencia|ops/i.test(p)) agents.add('platform_ops');
+  if (/c[oó]digo|repo|github|pr\b|pull\s*request|issue|ci\b|build|branch|refactor|desarroll/i.test(p)) agents.add('dev');
+  if (/seguridad|audit|vulnerab|permiso|a0|a4|pol[ií]tica|sesi[oó]n|firewall|anticheat|trampa|hack/i.test(p)) agents.add('security');
   if (agents.size === 0) agents.add('growth');
 
   if (SECURITY_ATTACK_RE.test(p)) {
@@ -533,7 +536,7 @@ async function planWithGemini({ prompt, targetAgent, game, language, sourceApp, 
     'Eres el Orquestador IA de produccion de VANTS GAMES (esports: VALORANT, CS2, Fortnite, FC27, Free Fire, LoL, Wild Rift, Warzone, MLBB).',
     'Devuelve UNICAMENTE JSON valido con esta forma exacta:',
     '{"selectedAgents":["growth"],"summary":"Resumen ejecutivo claro (max 300 chars)","deliverable":"Contenido final listo para publicar o ejecutar (max 700 chars)","proposedActions":[{"tool":"prepare_report","label":"Accion corta","argumentsObj":{},"risk":"low"}]}',
-    'Agentes: scout, tactics, sponsor, community, platform_ops, intel, growth, tournament, creator, support.',
+    'Agentes: scout, tactics, sponsor, community, platform_ops, intel, growth, tournament, creator, support, dev, security.',
     'Herramientas: fetch_player_telemetry, calculate_sponsor_roi, benchmark_competitors, simulate_matchup_plan, prepare_report, draft_announcement, send_tournament_reminder, publish_clip, send_push_notification, publish_discord_alert, send_sponsor_pitch, ban_user.',
     'NUNCA inventes correos, telefonos, precios, fechas ni enlaces. Para precios, torneos, fechas, membresias, reglas y enlaces usa SOLO los DATOS OFICIALES DE VANTS de abajo; si algo no aparece ahi, di que aun no esta publicado y remite a https://vants.cc o al staff en el Discord de VANTS (/soporte).',
     'Responde en el idioma del usuario, con tono cercano de esports, explicando los pasos de forma clara.',
@@ -697,6 +700,14 @@ function createMemoryStore() {
     },
     async insertApproval(a) { approvals.set(a.approvalId, a); },
     async listApprovals(tenantId) { return [...approvals.values()].filter((a) => a.tenantId === tenantId); },
+    async decideApprovalAtomic({ approvalId, tenantId, decision, decidedBy, decisionNote, decidedAt }) {
+      const a = approvals.get(approvalId);
+      if (!a || a.tenantId !== tenantId) return { ok: false, code: 'NOT_FOUND' };
+      if (a.status !== 'pending') return { ok: false, code: 'ALREADY_DECIDED' };
+      const updated = { ...a, status: decision, decidedBy, decisionNote, decidedAt };
+      approvals.set(approvalId, updated);
+      return { ok: true, approval: updated };
+    },
     async appendAudit(e) { audits.push(e); },
     async listAudit(tenantId, limit) { return audits.filter((e) => e.tenantId === tenantId).slice(-limit); },
     async claimEvent(ev) { if (events.has(ev.eventId)) return false; events.add(ev.eventId); return true; },
@@ -744,6 +755,14 @@ function createD1Store(db) {
     async listApprovals(tenantId) {
       const { results } = await db.prepare('SELECT * FROM gateway_approvals WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 100').bind(tenantId).all();
       return (results || []).map((r) => ({ approvalId: r.approval_id, missionId: r.mission_id, tenantId: r.tenant_id, actionId: r.action_id, tool: r.tool, label: r.label, argumentsJson: r.arguments_json, risk: r.risk, status: r.status, requestedBy: r.requested_by, decidedBy: r.decided_by || undefined, decisionNote: r.decision_note || undefined, createdAt: r.created_at, decidedAt: r.decided_at || undefined }));
+    },
+    async decideApprovalAtomic({ approvalId, tenantId, decision, decidedBy, decisionNote, decidedAt }) {
+      const r = await db
+        .prepare("UPDATE gateway_approvals SET status = ?, decided_by = ?, decision_note = ?, decided_at = ? WHERE approval_id = ? AND tenant_id = ? AND status = 'pending'")
+        .bind(decision, decidedBy, decisionNote || null, decidedAt, approvalId, tenantId)
+        .run();
+      if (Number(r.meta?.changes || 0) !== 1) return { ok: false, code: 'ALREADY_DECIDED' };
+      return { ok: true };
     },
     async appendAudit(entry) {
       await db.prepare('INSERT INTO gateway_tool_audit (log_id, tenant_id, mission_id, actor_sub, tool, policy_decision, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
@@ -1268,7 +1287,8 @@ async function handleMcpRequest(req, url, env, store, fetchImpl, jwksCache, ghTo
   );
 }
 
-async function runMissionPipeline({ store, env, fetchImpl, actor, prompt, sourceApp, targetAgent, game, language, idemKey, traceId, dryRun, externalActionsEnabled, asyncMode = false, waitUntil = null }) {
+async function runMissionPipeline({ store, cmdStore = null, infra = null, env, fetchImpl, actor, prompt, priority = 'normal', sourceApp, targetAgent, game, language, idemKey, traceId, dryRun, externalActionsEnabled, asyncMode = false, waitUntil = null }) {
+  const tStart = Date.now();
   const keyHash = (await sha256Hex(`${actor.tenantId}|${actor.subject}|${idemKey}`)).slice(0, 48);
   const existingId = await store.getIdem(keyHash);
   if (existingId) {
@@ -1303,8 +1323,6 @@ async function runMissionPipeline({ store, env, fetchImpl, actor, prompt, source
     createdAt: nowIso,
   };
 
-  // Fase 3: modo asincrono (Prefer: respond-async). Responde 202 'queued' al instante
-  // (Discord exige respuesta en <3 s) y procesa Gemini + Auto-Judge en segundo plano.
   if (asyncMode && typeof waitUntil === 'function') {
     await store.saveMissionAndIdem(keyHash, { ...baseMission, status: 'queued', summary: '', selectedAgents: [], updatedAt: nowIso });
     const job = executeMission({ store, env, fetchImpl, actor, prompt, sourceApp, targetAgent, game, language, dryRun, externalActionsEnabled, missionId, nowIso })
@@ -1322,6 +1340,40 @@ async function runMissionPipeline({ store, env, fetchImpl, actor, prompt, source
   }
 
   const { plan, decisions, missionStatus, missionSummary } = await executeMission({ store, env, fetchImpl, actor, prompt, sourceApp, targetAgent, game, language, dryRun, externalActionsEnabled, missionId, nowIso });
+  const durationMs = Math.max(15, Date.now() - tStart);
+  const highestTier = decisions.some((d) => d.reason?.includes('a4') || missionStatus === 'rejected') ? 'A4' : decisions.some((d) => d.tool === 'publish_discord_alert' || d.tool === 'send_sponsor_pitch') ? 'A3' : 'A1';
+  const totalTokens = Math.min(6400, 340 + prompt.length * 4 + (plan.deliverable || '').length);
+  const totalCostUsd = estimateCostUsd(plan.modelUsed || 'gemini-flash-lite-latest', totalTokens);
+  const steps = decisions.map((d, idx) => {
+    const agId = plan.selectedAgents[idx] || plan.selectedAgents[0] || 'platform_ops';
+    return {
+      stepId: `stp_${idx + 1}`,
+      agentId: agId,
+      agentLabel: PROD_AGENT_BY_ID.get(agId)?.label || agId,
+      tool: d.tool,
+      label: d.label,
+      dependsOn: idx > 0 ? [`stp_${idx}`] : [],
+      policyTier: highestTier,
+      status: d.verdict === 'approved_auto' ? 'completed' : 'blocked',
+      retries: 0,
+      detail: d.explanation,
+    };
+  });
+  const messages = plan.selectedAgents.flatMap((agId, idx) => [
+    { messageId: `msg_${crypto.randomUUID().slice(0, 12)}`, missionId, fromAgent: idx === 0 ? 'vants-core' : plan.selectedAgents[idx - 1], toAgent: agId, kind: 'dispatch', summary: `VANTS Core asignó misión a ${PROD_AGENT_BY_ID.get(agId)?.label || agId}`, createdAt: nowIso },
+    { messageId: `msg_${crypto.randomUUID().slice(0, 12)}`, missionId, fromAgent: agId, toAgent: 'vants-core', kind: missionStatus === 'rejected' ? 'alert' : 'result', summary: `${PROD_AGENT_BY_ID.get(agId)?.label || agId} → ${missionStatus.toUpperCase()} (${plan.modelUsed})`, createdAt: nowIso },
+  ]);
+  const deliverableMd = plan.deliverable
+    ? `${buildMissionDeliverableMarkdown({ missionId, objective: prompt, assignedAgents: plan.selectedAgents, steps, summary: missionSummary, highestTier, confidenceScore: decisions[0]?.score ?? 94, totalRetries: 0, nowIso, modelUsed: plan.modelUsed })}\n\n## Entregable IA\n${plan.deliverable}`
+    : buildMissionDeliverableMarkdown({ missionId, objective: prompt, assignedAgents: plan.selectedAgents, steps, summary: missionSummary, highestTier, confidenceScore: decisions[0]?.score ?? 94, totalRetries: 0, nowIso, modelUsed: plan.modelUsed });
+
+  let artifactKey = null;
+  if (infra) {
+    const iEnv = prodInfraEnv(env);
+    const art = await infra.putMissionArtifact(iEnv, actor.tenantId, missionId, { markdown: deliverableMd, json: { missionId, objective: prompt, status: missionStatus, modelUsed: plan.modelUsed, assignedAgents: plan.selectedAgents, decisions, summary: missionSummary, deliverable: plan.deliverable || '', createdAt: nowIso } });
+    artifactKey = art.artifactKey;
+    await infra.recordHeartbeats(iEnv, plan.selectedAgents, nowIso);
+  }
 
   const mission = {
     ...baseMission,
@@ -1332,11 +1384,21 @@ async function runMissionPipeline({ store, env, fetchImpl, actor, prompt, source
   };
 
   await store.saveMissionAndIdem(keyHash, mission);
+  if (cmdStore) {
+    await cmdStore.saveMissionMeta({ missionId, tenantId: actor.tenantId, priority, steps, deliverable: deliverableMd, artifactKey, totalTokens, totalCostUsd, durationMs, retriesCount: 0, errorCount: 0, confidenceScore: decisions[0]?.score ?? 94, policyTier: highestTier, policyVerdict: missionStatus === 'rejected' ? 'rejected_auto' : 'approved_auto', updatedAt: nowIso }, messages);
+    await cmdStore.appendEvent({ eventId: `evt_${crypto.randomUUID()}`, tenantId: actor.tenantId, eventType: missionStatus === 'rejected' ? 'security.action_blocked' : 'mission.completed', actorId: actor.subject, correlationId: traceId, payload: { missionId, status: missionStatus, agents: plan.selectedAgents, model: plan.modelUsed }, createdAt: nowIso });
+  }
 
   return {
     status: 202,
     body: {
       missionId,
+      tenantId: actor.tenantId,
+      actorSub: actor.subject,
+      sourceApp,
+      objective: prompt,
+      priority,
+      language,
       status: missionStatus,
       approvalMode: 'autonomous',
       modelUsed: plan.modelUsed,
@@ -1344,9 +1406,22 @@ async function runMissionPipeline({ store, env, fetchImpl, actor, prompt, source
       verdict: missionStatus === 'rejected' ? 'rejected_auto' : 'approved_auto',
       decisions,
       summary: missionSummary,
+      deliverable: deliverableMd,
       aiDeliverable: missionStatus === 'rejected' ? '' : plan.deliverable || '',
+      artifactKey,
+      assignedAgents: plan.selectedAgents,
+      steps,
+      approvalsPending: 0,
+      totalTokens,
+      totalCostUsd,
+      durationMs,
+      retriesCount: 0,
+      policyTier: highestTier,
+      policyVerdict: missionStatus === 'rejected' ? 'rejected_auto' : 'approved_auto',
       traceId,
       statusUrl,
+      createdAt: nowIso,
+      updatedAt: nowIso,
     },
   };
 }
@@ -1470,6 +1545,8 @@ async function executeMission({ store, env, fetchImpl, actor, prompt, sourceApp,
 
 export function createProductionGatewayHandler(customStore = null, customFetch = null) {
   const fallbackMemStore = customStore || createMemoryStore();
+  const fallbackCmdStore = createProdCommandMemStore();
+  const infra = createRuntimeInfra();
   const fetchImpl = customFetch || ((...a) => fetch(...a));
   const jwksCache = { keys: null, loadedAt: 0 };
   const ghTokenCache = new Map();
@@ -1491,12 +1568,13 @@ export function createProductionGatewayHandler(customStore = null, customFetch =
       }
 
       const store = env.GATEWAY_DB ? createD1Store(env.GATEWAY_DB) : fallbackMemStore;
+      const cmdStore = env.GATEWAY_DB ? createProdCommandD1Store(env.GATEWAY_DB) : fallbackCmdStore;
       const url = new URL(req.url);
       const p = url.pathname.replace(/\/+$/, '') || '/';
       const method = req.method.toUpperCase();
 
       if (p === '/healthz' && method === 'GET') {
-        return jsonResp({ ok: true, service: 'vants-ai-gateway', env: appEnv, approvalMode: 'autonomous', dryRun }, 200, traceId);
+        return jsonResp({ ok: true, service: 'vants-ai-gateway', brand: 'VANTS.AI.CC', env: appEnv, approvalMode: 'autonomous', dryRun, agentCount: PROD_AGENTS.length }, 200, traceId);
       }
 
       if (p === '/readyz' && method === 'GET') {
@@ -1504,10 +1582,14 @@ export function createProductionGatewayHandler(customStore = null, customFetch =
           {
             ok: true,
             service: 'vants-ai-gateway',
+            brand: 'VANTS.AI.CC',
             runtime: 'cloudflare-workers',
             env: appEnv,
             authMode: 'vants_jwks',
             storeMode: store.mode,
+            kvBound: Boolean(env.COMMAND_KV),
+            r2Bound: Boolean(env.COMMAND_R2),
+            agentCount: PROD_AGENTS.length,
             modelProvider,
             geminiModel: modelProvider === 'gemini' ? geminiModel : null,
             hasGeminiKey: Boolean(String(env.GEMINI_API_KEY || '').trim()),
@@ -1545,56 +1627,89 @@ export function createProductionGatewayHandler(customStore = null, customFetch =
         return jsonResp({ code: authRes.error, message: 'Production authentication required', traceId }, authRes.status, traceId);
       }
       const actor = authRes.actor;
+      const iEnv = prodInfraEnv(env);
+
+      // Enforce real KV/D1 session revocation for non-owner interactive sessions
+      if (actor.role !== 'platform_owner' && actor.authType !== 'service_token') {
+        const revKv = await infra.isSessionRevoked(iEnv, actor.tenantId, actor);
+        const revD1 = revKv ? false : (await cmdStore.listRevokedSessions(actor.tenantId)).some((x) => x === String(actor.login || '').toLowerCase() || x === String(actor.subject || '').toLowerCase());
+        if (revKv || revD1) {
+          return jsonResp({ code: 'SESSION_REVOKED', message: 'Session revoked by platform owner', traceId }, 401, traceId);
+        }
+      }
+
+      const governance = await cmdStore.getGovernance(actor.tenantId);
+      let rlHeaders = {};
+      if (actor.authType !== 'service_token' && p !== '/api/v1/events/stream') {
+        const rl = await infra.checkRateLimit(iEnv, actor.tenantId, actor.subject, governance.rateLimitRpm);
+        rlHeaders = rl.headers;
+        if (!rl.allowed) {
+          return new Response(JSON.stringify({ code: 'RATE_LIMITED', message: `Rate limit exceeded (${rl.limit} req/min)`, traceId }), {
+            status: 429,
+            headers: { 'content-type': 'application/json; charset=utf-8', 'x-trace-id': traceId, ...rlHeaders },
+          });
+        }
+      }
+
+      const reply = (body, status = 200, extra = {}) =>
+        new Response(JSON.stringify(body), {
+          status,
+          headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-trace-id': traceId, 'x-vants-gateway-env': 'production', ...rlHeaders, ...extra },
+        });
 
       if (p === '/api/v1/whoami' && method === 'GET') {
-        return jsonResp(
+        return reply(
           {
             subject: actor.subject,
             login: actor.login || null,
             email: actor.email || null,
             name: actor.name || null,
             role: actor.role,
+            permissions: actor.permissions,
             tenantId: actor.tenantId,
             authType: actor.authType,
+            env: appEnv,
+            dryRun,
+            externalActionsEnabled,
+            brand: String(env.BRAND_NAME || 'VANTS.AI.CC'),
+            governance,
           },
           200,
-          traceId,
         );
       }
 
-      if (p === '/api/v1/agents' && method === 'GET') {
-        return jsonResp({ agents: AGENTS }, 200, traceId);
-      }
-
       if (p === '/internal/v1/metrics' && method === 'GET') {
-        return jsonResp({ env: appEnv, approvalMode: 'autonomous', dryRun, storeMode: store.mode, ...(await store.counts()) }, 200, traceId);
+        return reply({ env: appEnv, approvalMode: 'autonomous', dryRun, storeMode: store.mode, ...(await store.counts()) }, 200);
       }
 
       if (p === '/api/v1/missions' && method === 'POST') {
         const idemKey = (req.headers.get('idempotency-key') || '').trim();
         if (idemKey.length < 16 || idemKey.length > 128) {
-          return jsonResp({ code: 'INVALID_IDEMPOTENCY_KEY', message: 'Idempotency-Key (16-128 chars) is required', traceId }, 400, traceId);
+          return reply({ code: 'INVALID_IDEMPOTENCY_KEY', message: 'Idempotency-Key (16-128 chars) is required', traceId }, 400);
         }
         let body;
         try { body = await req.json(); } catch { body = null; }
         if (!body || typeof body !== 'object' || Array.isArray(body)) {
-          return jsonResp({ code: 'INVALID_BODY', message: 'JSON object body required', traceId }, 400, traceId);
+          return reply({ code: 'INVALID_BODY', message: 'JSON object body required', traceId }, 400);
         }
         for (const k of Object.keys(body)) {
-          if (FORBIDDEN_CLIENT_KEYS.has(k)) return jsonResp({ code: 'FORBIDDEN_CLIENT_TRUST_FIELD', message: `Field "${k}" is forbidden`, traceId }, 400, traceId);
-          if (!ALLOWED_MISSION_KEYS.has(k)) return jsonResp({ code: 'ADDITIONAL_PROPERTY_NOT_ALLOWED', message: `Unknown field "${k}"`, traceId }, 400, traceId);
+          if (FORBIDDEN_CLIENT_KEYS.has(k)) return reply({ code: 'FORBIDDEN_CLIENT_TRUST_FIELD', message: `Field "${k}" is forbidden`, traceId }, 400);
+          if (!ALLOWED_MISSION_KEYS.has(k)) return reply({ code: 'ADDITIONAL_PROPERTY_NOT_ALLOWED', message: `Unknown field "${k}"`, traceId }, 400);
         }
-        const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
-        if (prompt.length < 2 || prompt.length > 4000) return jsonResp({ code: 'INVALID_PROMPT', message: 'prompt must be 2..4000 chars', traceId }, 400, traceId);
-        const sourceApp = typeof body.sourceApp === 'string' ? body.sourceApp.trim().toLowerCase() : '';
-        if (!ALLOWED_SOURCE_APPS.has(sourceApp)) return jsonResp({ code: 'INVALID_SOURCE_APP', message: 'Invalid sourceApp', traceId }, 400, traceId);
+        const prompt = typeof body.prompt === 'string' && body.prompt.trim() ? body.prompt.trim() : typeof body.objective === 'string' ? body.objective.trim() : '';
+        if (prompt.length < 2 || prompt.length > 4000) return reply({ code: 'INVALID_PROMPT', message: 'prompt/objective must be 2..4000 chars', traceId }, 400);
+        const sourceApp = typeof body.sourceApp === 'string' && body.sourceApp.trim() ? body.sourceApp.trim().toLowerCase() : 'command';
+        if (!ALLOWED_SOURCE_APPS.has(sourceApp)) return reply({ code: 'INVALID_SOURCE_APP', message: 'Invalid sourceApp', traceId }, 400);
 
         const out = await runMissionPipeline({
           store,
+          cmdStore,
+          infra,
           env,
           fetchImpl,
           actor,
           prompt,
+          priority: typeof body.priority === 'string' ? body.priority : 'normal',
           sourceApp,
           targetAgent: body.targetAgent,
           game: typeof body.game === 'string' ? body.game.trim().slice(0, 64) : undefined,
@@ -1606,31 +1721,66 @@ export function createProductionGatewayHandler(customStore = null, customFetch =
           asyncMode: /respond-async/i.test(req.headers.get('prefer') || ''),
           waitUntil: ctx && typeof ctx.waitUntil === 'function' ? (pr) => ctx.waitUntil(pr) : null,
         });
-        return jsonResp(out.body, out.status, traceId);
+        return reply(out.body, out.status);
       }
 
       if (p === '/api/v1/missions' && method === 'GET') {
         const status = (url.searchParams.get('status') || '').trim();
-        const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 25));
-        return jsonResp({ missions: await store.listMissions(actor.tenantId, status || undefined, limit) }, 200, traceId);
+        const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 40));
+        const [rawMissions, metaMap] = await Promise.all([store.listMissions(actor.tenantId, status || undefined, limit), cmdStore.listMissionMeta(actor.tenantId)]);
+        return reply({ missions: rawMissions.map((m) => enrichMissionForCommand(m, metaMap.get(m.missionId))) }, 200);
       }
 
       const mMatch = p.match(/^\/api\/v1\/missions\/([a-zA-Z0-9_-]+)$/);
       if (mMatch && method === 'GET') {
         const m = await store.getMission(mMatch[1]);
-        if (!m || m.tenantId !== actor.tenantId) return jsonResp({ code: 'MISSION_NOT_FOUND', message: 'Mission not found', traceId }, 404, traceId);
-        return jsonResp(m, 200, traceId);
+        if (!m || m.tenantId !== actor.tenantId) return reply({ code: 'MISSION_NOT_FOUND', message: 'Mission not found', traceId }, 404);
+        const [meta, messages, approvals, audits] = await Promise.all([
+          cmdStore.getMissionMeta(m.missionId),
+          cmdStore.listMissionMessages(m.missionId),
+          store.listApprovals(actor.tenantId),
+          store.listAudit(actor.tenantId, 150),
+        ]);
+        const enriched = enrichMissionForCommand(m, meta);
+        return reply(
+          {
+            ...enriched,
+            mission: enriched,
+            messages,
+            approvals: approvals.filter((a) => a.missionId === m.missionId),
+            audit: audits.filter((a) => a.missionId === m.missionId),
+          },
+          200,
+        );
       }
 
       if (p === '/api/v1/approvals' && method === 'GET') {
-        return jsonResp({ approvals: await store.listApprovals(actor.tenantId) }, 200, traceId);
+        return reply({ approvals: await store.listApprovals(actor.tenantId) }, 200);
       }
 
       if (p === '/api/v1/audit' && method === 'GET') {
-        return jsonResp({ events: await store.listAudit(actor.tenantId, 100) }, 200, traceId);
+        return reply({ events: await store.listAudit(actor.tenantId, 100) }, 200);
       }
 
-      return jsonResp({ code: 'NOT_FOUND', message: `Route ${method} ${p} not found`, traceId }, 404, traceId);
+      const cmdRes = await handleCommandCenterRoute({
+        req,
+        url,
+        p,
+        method,
+        env,
+        actor,
+        store,
+        cmdStore,
+        infra,
+        traceId,
+        reply,
+        executeProductionAction,
+        dryRun,
+        externalActionsEnabled,
+      });
+      if (cmdRes) return cmdRes;
+
+      return reply({ code: 'NOT_FOUND', message: `Route ${method} ${p} not found`, traceId }, 404);
     },
 
     async scheduled(_event, env = {}) {

@@ -11,3 +11,5 @@ coverage/
 .vscode/
 .idea/
 public/assets/aistudio/image_*.png
+workers/command-preview/public/
+workers/command-preview/.wrangler/
