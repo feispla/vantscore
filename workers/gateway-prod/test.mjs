@@ -473,4 +473,94 @@ const prodEnv = {
   assert.match(instrucciones[3], /Codigo de conducta/);
 }
 
-console.log('OK: Production vants-ai-gateway + vants-ai console tests passed (all 10 suites)');
+// 11. GitHub Marketplace webhook (HMAC-SHA256 verification + ping + marketplace_purchase idempotency)
+{
+  const secret = 'gh_mkt_test_secret_0123456789abcdef';
+  const sign = (bodyStr, key = secret) => 'sha256=' + crypto.createHmac('sha256', key).update(bodyStr).digest('hex');
+  const envWithHook = { ...prodEnv, GITHUB_MARKETPLACE_WEBHOOK_SECRET: secret };
+
+  // 503 fail-closed when secret is not configured
+  const rNoSecret = await worker.fetch(
+    new Request('https://gateway.vants.cc/webhooks/github-marketplace', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-github-event': 'ping' },
+      body: '{}',
+    }),
+    prodEnv,
+  );
+  assert.equal(rNoSecret.status, 503);
+
+  // 401 when signature missing or forged
+  const pingBody = JSON.stringify({ zen: 'Keep it logically awesome.', hook_id: 424242 });
+  const rBadSig = await worker.fetch(
+    new Request('https://gateway.vants.cc/webhooks/github-marketplace', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-github-event': 'ping',
+        'x-github-delivery': '11111111-2222-3333-4444-555555555555',
+        'x-hub-signature-256': sign(pingBody, 'wrong-secret'),
+      },
+      body: pingBody,
+    }),
+    envWithHook,
+  );
+  assert.equal(rBadSig.status, 401);
+
+  // 200 OK on valid signed ping
+  const rPing = await worker.fetch(
+    new Request('https://gateway.vants.cc/webhooks/github-marketplace', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-github-event': 'ping',
+        'x-github-delivery': '11111111-2222-3333-4444-555555555555',
+        'x-hub-signature-256': sign(pingBody),
+      },
+      body: pingBody,
+    }),
+    envWithHook,
+  );
+  assert.equal(rPing.status, 200);
+  const dPing = await rPing.json();
+  assert.equal(dPing.ok, true);
+  assert.equal(dPing.event, 'ping');
+  assert.equal(dPing.hookId, 424242);
+
+  // 200 OK on valid marketplace_purchase + idempotent duplicate replay
+  const purchaseBody = JSON.stringify({
+    action: 'purchased',
+    effective_date: '2026-12-17T00:00:00+00:00',
+    marketplace_purchase: {
+      account: { type: 'Organization', id: 1, login: 'VANTSGAMES' },
+      plan: { id: 99, name: 'Free' },
+    },
+  });
+  const delivery = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  const mkPurchaseReq = () =>
+    new Request('https://gateway.vants.cc/webhooks/github-marketplace', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-github-event': 'marketplace_purchase',
+        'x-github-delivery': delivery,
+        'x-hub-signature-256': sign(purchaseBody),
+      },
+      body: purchaseBody,
+    });
+  const rBuy1 = await worker.fetch(mkPurchaseReq(), envWithHook);
+  assert.equal(rBuy1.status, 200);
+  const dBuy1 = await rBuy1.json();
+  assert.equal(dBuy1.ok, true);
+  assert.equal(dBuy1.action, 'purchased');
+  assert.equal(dBuy1.duplicate, false);
+  assert.equal(dBuy1.account, 'VANTSGAMES');
+  assert.equal(dBuy1.plan, 'Free');
+
+  const rBuy2 = await worker.fetch(mkPurchaseReq(), envWithHook);
+  assert.equal(rBuy2.status, 200);
+  const dBuy2 = await rBuy2.json();
+  assert.equal(dBuy2.duplicate, true);
+}
+
+console.log('OK: Production vants-ai-gateway + vants-ai console tests passed (all 11 suites)');

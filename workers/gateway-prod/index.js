@@ -71,6 +71,113 @@ export async function hmacSha256Hex(secret, message) {
   return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+const MAX_WEBHOOK_BYTES = 262144;
+
+export async function verifyGitHubWebhookSignature(secret, rawBytes, sigHeader) {
+  const s = String(secret || '').trim();
+  const m = String(sigHeader || '').trim().match(/^sha256=([0-9a-f]{64})$/i);
+  if (!s || !m) return false;
+  const hex = m[1].toLowerCase();
+  const sigBytes = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) sigBytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(s), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
+  return crypto.subtle.verify('HMAC', key, sigBytes, rawBytes);
+}
+
+async function handleGitHubMarketplaceWebhook(req, env, store, traceId) {
+  const secret = String(env.GITHUB_MARKETPLACE_WEBHOOK_SECRET || '').trim();
+  if (!secret) {
+    return jsonResp({ code: 'WEBHOOK_NOT_CONFIGURED', message: 'GitHub Marketplace webhook secret is not configured', traceId }, 503, traceId);
+  }
+
+  const contentLen = Number(req.headers.get('content-length') || 0);
+  if (Number.isFinite(contentLen) && contentLen > MAX_WEBHOOK_BYTES) {
+    return jsonResp({ code: 'PAYLOAD_TOO_LARGE', message: 'Webhook payload exceeds size limit', traceId }, 413, traceId);
+  }
+
+  const rawBytes = await req.arrayBuffer();
+  if (rawBytes.byteLength > MAX_WEBHOOK_BYTES) {
+    return jsonResp({ code: 'PAYLOAD_TOO_LARGE', message: 'Webhook payload exceeds size limit', traceId }, 413, traceId);
+  }
+
+  const sigHeader = req.headers.get('x-hub-signature-256') || '';
+  const valid = await verifyGitHubWebhookSignature(secret, rawBytes, sigHeader);
+  if (!valid) {
+    return jsonResp({ code: 'INVALID_WEBHOOK_SIGNATURE', message: 'Invalid X-Hub-Signature-256 signature', traceId }, 401, traceId);
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(new TextDecoder().decode(rawBytes));
+  } catch {
+    return jsonResp({ code: 'INVALID_JSON', message: 'Webhook payload must be valid JSON', traceId }, 400, traceId);
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return jsonResp({ code: 'INVALID_BODY', message: 'JSON object payload required', traceId }, 400, traceId);
+  }
+
+  const ghEvent = String(req.headers.get('x-github-event') || '').trim().toLowerCase() || 'unknown';
+  const rawDelivery = String(req.headers.get('x-github-delivery') || '').trim();
+  const deliveryId = /^[a-zA-Z0-9._-]{4,128}$/.test(rawDelivery) ? rawDelivery : `dlv_${crypto.randomUUID()}`;
+  const nowIso = new Date().toISOString();
+
+  if (ghEvent === 'ping') {
+    const hookId = payload.hook_id ?? payload.hook?.id ?? null;
+    await store.claimEvent({
+      eventId: `gh_mkt_${deliveryId}`,
+      producer: 'github-marketplace',
+      eventName: 'ping',
+      tenantId: 'vants_org_main',
+      traceId,
+      receivedAt: nowIso,
+    }).catch(() => false);
+    console.log(JSON.stringify({ event: 'github_marketplace_webhook', ghEvent: 'ping', deliveryId, hookId, traceId }));
+    return jsonResp({ ok: true, event: 'ping', deliveryId, hookId, traceId }, 200, traceId);
+  }
+
+  if (ghEvent === 'marketplace_purchase') {
+    const action = String(payload.action || 'unknown').trim().slice(0, 64);
+    const mp = payload.marketplace_purchase && typeof payload.marketplace_purchase === 'object' ? payload.marketplace_purchase : {};
+    const accountLogin = typeof mp.account?.login === 'string' ? mp.account.login.slice(0, 80) : null;
+    const accountType = typeof mp.account?.type === 'string' ? mp.account.type.slice(0, 32) : null;
+    const planId = mp.plan?.id ?? null;
+    const planName = typeof mp.plan?.name === 'string' ? mp.plan.name.slice(0, 80) : null;
+    const effectiveDate = typeof payload.effective_date === 'string' ? payload.effective_date.slice(0, 64) : null;
+
+    const claimed = await store.claimEvent({
+      eventId: `gh_mkt_${deliveryId}`,
+      producer: 'github-marketplace',
+      eventName: `marketplace_purchase.${action}`,
+      tenantId: 'vants_org_main',
+      traceId,
+      receivedAt: nowIso,
+    }).catch(() => true);
+
+    console.log(JSON.stringify({
+      event: 'github_marketplace_webhook',
+      ghEvent,
+      action,
+      deliveryId,
+      duplicate: !claimed,
+      accountLogin,
+      accountType,
+      planId,
+      planName,
+      effectiveDate,
+      traceId,
+    }));
+
+    return jsonResp(
+      { ok: true, event: 'marketplace_purchase', action, deliveryId, duplicate: !claimed, account: accountLogin, plan: planName, traceId },
+      200,
+      traceId,
+    );
+  }
+
+  console.log(JSON.stringify({ event: 'github_marketplace_webhook', ghEvent, deliveryId, ignored: true, traceId }));
+  return jsonResp({ ok: true, event: ghEvent, ignored: true, deliveryId, traceId }, 200, traceId);
+}
+
 function timingSafeEqualStr(a, b) {
   const aa = new TextEncoder().encode(String(a || ''));
   const bb = new TextEncoder().encode(String(b || ''));
@@ -968,6 +1075,7 @@ export function createProductionGatewayHandler(customStore = null, customFetch =
             modelProvider,
             geminiModel: modelProvider === 'gemini' ? geminiModel : null,
             hasGeminiKey: Boolean(String(env.GEMINI_API_KEY || '').trim()),
+            hasGitHubMarketplaceWebhookSecret: Boolean(String(env.GITHUB_MARKETPLACE_WEBHOOK_SECRET || '').trim()),
             approvalMode: 'autonomous',
             dryRun,
             externalActionsEnabled,
@@ -978,6 +1086,10 @@ export function createProductionGatewayHandler(customStore = null, customFetch =
           200,
           traceId,
         );
+      }
+
+      if (p === '/webhooks/github-marketplace' && method === 'POST') {
+        return handleGitHubMarketplaceWebhook(req, env, store, traceId);
       }
 
       const authRes = await authenticateProduction(req, env, fetchImpl, jwksCache);
