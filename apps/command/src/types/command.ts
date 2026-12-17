@@ -12,6 +12,29 @@ export type NavRouteId =
   | 'analytics'
   | 'settings';
 
+export interface GovernanceSettings {
+  tenantId: string;
+  dailyBudgetUsd: number;
+  maxTokensPerMission: number;
+  rateLimitRpm: number;
+  approvalMode: 'hitl' | 'auto_judge';
+  alertThresholdPct: number;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface AgentConfigVersion {
+  agentId: string;
+  version: number;
+  model: string;
+  instructions: string;
+  tools: string[];
+  status: string;
+  enabled: boolean;
+  changedBy: string;
+  createdAt: string;
+}
+
 export interface PreviewActor {
   subject: string;
   login: string;
@@ -25,6 +48,7 @@ export interface PreviewActor {
   dryRun: boolean;
   externalActionsEnabled: boolean;
   brand: string;
+  governance?: GovernanceSettings;
 }
 
 export interface ToolCatalogItem {
@@ -48,10 +72,12 @@ export interface AgentRecord {
   tools: string[];
   version: number;
   updatedAt: string | null;
+  heartbeatAt?: string | null;
   metrics: {
     missionsAssigned: number;
     missionsCompleted: number;
     actionsBlocked: number;
+    successRate?: number | null;
     lastMissionAt: string | null;
   };
 }
@@ -90,6 +116,8 @@ export interface MissionRecord {
   language: 'es' | 'en';
   status: 'completed' | 'pending_approval' | 'rejected' | 'cancelled' | 'failed';
   summary: string;
+  deliverable?: string;
+  artifactKey?: string | null;
   assignedAgents: string[];
   steps: MissionStep[];
   approvalsPending: number;
@@ -147,6 +175,7 @@ export interface SystemHealthResponse {
   dryRun: boolean;
   externalActionsEnabled: boolean;
   storeMode: string;
+  governance?: GovernanceSettings;
   services: { id: string; name: string; status: string; latencyMs: number | null; detail: string }[];
   counts: {
     totalAgents: number;
@@ -192,6 +221,9 @@ export interface WorkflowRecord {
   name: string;
   description: string;
   triggerType: string;
+  scheduleCron?: string | null;
+  maxRetries?: number;
+  notifyOnFailure?: boolean;
   enabled: boolean;
   version: number;
   nodes: WorkflowNode[];

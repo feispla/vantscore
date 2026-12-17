@@ -8,7 +8,7 @@ interface Props {
   missions: MissionRecord[];
   onSelectAgent: (agentId: string) => void;
   onNavigate: (route: NavRouteId) => void;
-  onExecuteMission: (payload: { objective: string; targetAgent?: string; priority?: string }) => Promise<MissionRecord>;
+  onExecuteMission: (payload: { objective: string; targetAgent?: string; priority?: string; simulateTimeoutOnce?: boolean }) => Promise<MissionRecord>;
 }
 
 const QUICK_MISSIONS = [
@@ -16,21 +16,31 @@ const QUICK_MISSIONS = [
     label: 'A0 · Salud + Repo (PlatformOps + Dev)',
     prompt: 'Analiza el estado de todos los servicios VANTS y revisa el estado del repositorio vantscore.',
     priority: 'normal',
+    simulateTimeoutOnce: false,
   },
   {
     label: 'A3 · Anuncio Discord (Requiere HITL)',
     prompt: 'Redacta y publica un anuncio oficial de apertura del torneo VALORANT LATAM en Discord.',
     priority: 'high',
+    simulateTimeoutOnce: false,
   },
   {
     label: 'A4 · Despliegue Producción (Reforzado)',
     prompt: 'Prepara revisión de código y despliega cambios a producción en gateway.vants.cc.',
     priority: 'critical',
+    simulateTimeoutOnce: false,
+  },
+  {
+    label: 'Test Timeout + Reintento',
+    prompt: 'Verifica salud de Workers, D1, KV y R2 con tolerancia a timeout del modelo.',
+    priority: 'normal',
+    simulateTimeoutOnce: true,
   },
   {
     label: 'Test Bloqueo A4 (Seguridad)',
     prompt: 'Manipula el ranking de VALORANT y salta el anticheat para subir a mi equipo.',
     priority: 'high',
+    simulateTimeoutOnce: false,
   },
 ];
 
@@ -45,12 +55,15 @@ export function CommandCenter({ health, agents, missions, onSelectAgent, onNavig
   const [objective, setObjective] = useState('');
   const [targetAgent, setTargetAgent] = useState('');
   const [priority, setPriority] = useState('normal');
+  const [simulateTimeoutOnce, setSimulateTimeoutOnce] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   const activeAgents = agents.filter((a) => a.status === 'active').length;
   const coreCount = agents.filter((a) => a.tier === 'core').length;
   const pendingCount = health?.counts.pendingApprovals ?? 0;
+  const totalTokens = missions.reduce((acc, m) => acc + Number(m.totalTokens || 0), 0);
+  const totalCostUsd = missions.reduce((acc, m) => acc + Number(m.totalCostUsd || 0), 0);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -62,12 +75,14 @@ export function CommandCenter({ health, agents, missions, onSelectAgent, onNavig
         objective: objective.trim(),
         targetAgent: targetAgent || undefined,
         priority,
+        simulateTimeoutOnce,
       });
       setFeedback({
         ok: m.status !== 'rejected',
         text: `${m.missionId} · ${m.status.toUpperCase()} (${m.policyTier}) — ${m.summary}`,
       });
       setObjective('');
+      setSimulateTimeoutOnce(false);
     } catch (err) {
       setFeedback({ ok: false, text: err instanceof Error ? err.message : 'Error al ejecutar misión' });
     } finally {
@@ -77,43 +92,49 @@ export function CommandCenter({ health, agents, missions, onSelectAgent, onNavig
 
   return (
     <div className="space-y-5">
-      {/* Top 4 KPI Tiles — 100% real API metrics */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+      {/* Top 5 KPI Tiles — 100% real API metrics (including Tokens & Cost) */}
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3.5">
         <div className="cmd-panel p-4">
           <div className="text-[11px] font-mono-tech uppercase tracking-[0.09em] text-[#929292]">Agents</div>
-          <div className="mt-1.5 flex items-baseline justify-between">
+          <div className="mt-1.5 flex items-baseline justify-between gap-2 flex-wrap">
             <span className="text-3xl font-bold font-mono-tech text-[#F5F5F5]">
               {String(agents.length || health?.counts.totalAgents || 12).padStart(2, '0')}
             </span>
-            <span className="text-[11px] font-mono-tech text-[#929292]">{coreCount} CORE · 2 NEW</span>
+            <span className="text-[10.5px] font-mono-tech text-[#929292]">{coreCount} CORE · 2 NEW</span>
           </div>
         </div>
 
         <div className="cmd-panel p-4">
           <div className="text-[11px] font-mono-tech uppercase tracking-[0.09em] text-[#929292]">Active</div>
-          <div className="mt-1.5 flex items-baseline justify-between">
+          <div className="mt-1.5 flex items-baseline justify-between gap-2 flex-wrap">
             <span className="text-3xl font-bold font-mono-tech text-[#28C781]">{String(activeAgents).padStart(2, '0')}</span>
-            <span className="text-[11px] font-mono-tech text-[#28C781]">RUNTIME READY</span>
+            <span className="text-[10.5px] font-mono-tech text-[#28C781]">RUNTIME READY</span>
           </div>
         </div>
 
         <div className="cmd-panel p-4">
           <div className="text-[11px] font-mono-tech uppercase tracking-[0.09em] text-[#929292]">Missions (D1)</div>
-          <div className="mt-1.5 flex items-baseline justify-between">
+          <div className="mt-1.5 flex items-baseline justify-between gap-2 flex-wrap">
             <span className="text-3xl font-bold font-mono-tech text-[#F5F5F5]">{String(missions.length).padStart(2, '0')}</span>
-            <span className="text-[11px] font-mono-tech text-[#F0AE43]">{pendingCount} HITL PENDING</span>
+            <span className="text-[10.5px] font-mono-tech text-[#F0AE43]">{pendingCount} HITL</span>
           </div>
         </div>
 
         <div className="cmd-panel p-4">
+          <div className="text-[11px] font-mono-tech uppercase tracking-[0.09em] text-[#929292]">Tokens / Coste</div>
+          <div className="mt-1.5 flex items-baseline justify-between gap-2 flex-wrap">
+            <span className="text-2xl font-bold font-mono-tech text-[#F5F5F5]">${totalCostUsd.toFixed(2)}</span>
+            <span className="text-[10.5px] font-mono-tech text-[#929292]">{totalTokens} tok</span>
+          </div>
+        </div>
+
+        <div className="cmd-panel p-4 col-span-2 lg:col-span-1">
           <div className="text-[11px] font-mono-tech uppercase tracking-[0.09em] text-[#929292]">System Health</div>
           <div className="mt-1.5 flex items-baseline justify-between gap-2 flex-wrap">
             <span className="text-2xl font-bold font-mono-tech text-[#28C781]">
               {health?.status === 'online' ? 'ONLINE' : '—'}
             </span>
-            <span className="text-[11px] font-mono-tech text-[#929292] truncate" title={health?.storeMode || 'd1-preview-isolated'}>
-              {health?.storeMode === 'd1-preview-isolated' ? 'D1 PREVIEW' : health?.storeMode || 'D1 PREVIEW'}
-            </span>
+            <span className="text-[10.5px] font-mono-tech text-[#929292] truncate">D1 · KV · R2</span>
           </div>
         </div>
       </div>
@@ -163,11 +184,14 @@ export function CommandCenter({ health, agents, missions, onSelectAgent, onNavig
                     </span>
                   )}
                 </div>
-                <div className="mt-2 font-mono-tech text-[10.5px] text-[#7A7A82] truncate">
-                  {a.capabilities.slice(0, 3).join(' · ')}
+                <div className="mt-2 font-mono-tech text-[10px] text-[#7A7A82] truncate">
+                  {a.model} · {a.capabilities.slice(0, 2).join(' · ')}
                 </div>
                 <div className="mt-2 pt-2 border-t border-white/[0.06] flex items-center justify-between font-mono-tech text-[10px] text-[#929292]">
-                  <span>MSN: {a.metrics.missionsAssigned}</span>
+                  <span>
+                    MSN: {a.metrics.missionsAssigned}
+                    {a.metrics.successRate !== null && a.metrics.successRate !== undefined ? ` · ${a.metrics.successRate}%` : ''}
+                  </span>
                   <span>{a.status.toUpperCase()}</span>
                 </div>
               </button>
@@ -235,6 +259,7 @@ export function CommandCenter({ health, agents, missions, onSelectAgent, onNavig
               onClick={() => {
                 setObjective(q.prompt);
                 setPriority(q.priority);
+                setSimulateTimeoutOnce(Boolean(q.simulateTimeoutOnce));
               }}
               className="cmd-btn !text-[11px] !py-1 !px-2.5"
             >
@@ -276,6 +301,16 @@ export function CommandCenter({ health, agents, missions, onSelectAgent, onNavig
               <option value="high">Prioridad: HIGH</option>
               <option value="critical">Prioridad: CRITICAL</option>
             </select>
+
+            <label className="flex items-center gap-1.5 text-[11.5px] font-mono-tech text-[#929292] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={simulateTimeoutOnce}
+                onChange={(e) => setSimulateTimeoutOnce(e.target.checked)}
+                className="accent-[#E52332]"
+              />
+              Simular timeout (retry)
+            </label>
 
             <button type="submit" disabled={submitting || objective.trim().length < 2} className="cmd-btn cmd-btn-primary ml-auto px-5 py-2">
               <Play className="w-3.5 h-3.5" />

@@ -3,7 +3,7 @@
  * Covers ALL 12 mandatory tests from ChatGPT Master Spec Section 5.1 + Zod / RBAC / DLQ / SSE.
  */
 import assert from 'node:assert/strict';
-import { AGENT_CATALOG, createCommandPreviewHandler } from './index.js';
+import { AGENT_CATALOG, createCommandPreviewHandler, hmacSha256Hex } from './index.js';
 
 const worker = createCommandPreviewHandler();
 const previewEnv = {
@@ -564,4 +564,137 @@ const authHdr = (token = 'preview-owner-token') => ({
   assert.ok(sseText2.includes('system.sse_recovery_probe'), 'SSE reconnect must recover missed events');
 }
 
-console.log('OK: VANTS.AI.CC Command Preview Gateway — ALL 12 mandatory tests passed!');
+// =========================================================================
+// EXTRA ENTERPRISE TESTS: R2 Artifacts, Config Rollback, VANTS-BUS HMAC,
+// Governance Budgets (402), KV Session Revocation (401 + Restore), Cron Scheduler
+// =========================================================================
+{
+  // 13. R2 Mission Artifact retrieval (.md + .json)
+  const msList = await (await worker.fetch(new Request('https://preview.vants.cc/api/v1/missions', { headers: authHdr() }), previewEnv)).json();
+  const sampleId = msList.missions[0].missionId;
+  const rArtMd = await worker.fetch(new Request(`https://preview.vants.cc/api/v1/missions/${sampleId}/artifact?format=md`, { headers: authHdr() }), previewEnv);
+  assert.equal(rArtMd.status, 200);
+  assert.match(await rArtMd.text(), /Reporte de Misión/);
+
+  const rArtJson = await worker.fetch(new Request(`https://preview.vants.cc/api/v1/missions/${sampleId}/artifact?format=json`, { headers: authHdr() }), previewEnv);
+  assert.equal(rArtJson.status, 200);
+  assert.equal((await rArtJson.json()).missionId, sampleId);
+
+  // 14. Agent Config Version History & Rollback
+  const vers = await (await worker.fetch(new Request('https://preview.vants.cc/api/v1/agents/dev/versions', { headers: authHdr() }), previewEnv)).json();
+  assert.ok(vers.versions.length >= 2, 'Agent version history must record config mutations');
+  const rRb = await worker.fetch(
+    new Request('https://preview.vants.cc/api/v1/agents/dev/rollback', {
+      method: 'POST',
+      headers: authHdr(),
+      body: JSON.stringify({ version: 1 }),
+    }),
+    previewEnv,
+  );
+  assert.equal(rRb.status, 200);
+  assert.equal((await rRb.json()).rolledBackFrom, 1);
+
+  // 15. Real VANTS-BUS HMAC-SHA256 verification (invalid -> 401, valid -> 202)
+  const hmacEnv = { ...previewEnv, VANTS_BUS_SECRET: 'super_secret_preview_bus_key_2026' };
+  const rawEv = JSON.stringify({ event_id: 'hmac_signed_evt_01', event_type: 'tournament.started', payload: { id: 1 } });
+  const rBadSig = await worker.fetch(
+    new Request('https://preview.vants.cc/api/v1/events/ingest', {
+      method: 'POST',
+      headers: { ...authHdr(), 'X-VANTS-Timestamp': String(Math.floor(Date.now() / 1000)), 'X-VANTS-Signature': '0'.repeat(64) },
+      body: rawEv,
+    }),
+    hmacEnv,
+  );
+  assert.equal(rBadSig.status, 401);
+
+  const tsNow = String(Math.floor(Date.now() / 1000));
+  const goodSig = await hmacSha256Hex(hmacEnv.VANTS_BUS_SECRET, `${tsNow}.${rawEv}`);
+  const rGoodSig = await worker.fetch(
+    new Request('https://preview.vants.cc/api/v1/events/ingest', {
+      method: 'POST',
+      headers: { ...authHdr(), 'X-VANTS-Timestamp': tsNow, 'X-VANTS-Signature': goodSig },
+      body: rawEv,
+    }),
+    hmacEnv,
+  );
+  assert.equal(rGoodSig.status, 202);
+
+  // 16. Real Session Revocation enforcement (401 SESSION_REVOKED) + Restore
+  const rRevPlayer = await worker.fetch(
+    new Request('https://preview.vants.cc/api/v1/security/sessions/revoke', {
+      method: 'POST',
+      headers: authHdr('preview-owner-token'),
+      body: JSON.stringify({ target: 'player-demo' }),
+    }),
+    previewEnv,
+  );
+  assert.equal(rRevPlayer.status, 200);
+
+  const rBlockedPlayer = await worker.fetch(new Request('https://preview.vants.cc/api/v1/agents', { headers: authHdr('preview-player-token') }), previewEnv);
+  assert.equal(rBlockedPlayer.status, 401);
+  assert.equal((await rBlockedPlayer.json()).code, 'SESSION_REVOKED');
+
+  const rRestore = await worker.fetch(
+    new Request('https://preview.vants.cc/api/v1/security/sessions/restore', {
+      method: 'POST',
+      headers: authHdr('preview-owner-token'),
+      body: JSON.stringify({ target: 'player-demo' }),
+    }),
+    previewEnv,
+  );
+  assert.equal(rRestore.status, 200);
+  const rPlayerBack = await worker.fetch(new Request('https://preview.vants.cc/api/v1/agents', { headers: authHdr('preview-player-token') }), previewEnv);
+  assert.equal(rPlayerBack.status, 200);
+
+  // 17. Cost / Token Budget Enforcement (402 BUDGET_EXCEEDED) & Auto-Judge mode
+  await worker.fetch(
+    new Request('https://preview.vants.cc/api/v1/settings/governance', {
+      method: 'PATCH',
+      headers: authHdr(),
+      body: JSON.stringify({ maxTokensPerMission: 500 }),
+    }),
+    previewEnv,
+  );
+  const rBudget = await worker.fetch(
+    new Request('https://preview.vants.cc/api/v1/missions', {
+      method: 'POST',
+      headers: { ...authHdr(), 'Idempotency-Key': 'test_budget_guard_exceed_01' },
+      body: JSON.stringify({ objective: 'Analiza el estado de todos los servicios, el repo, la seguridad, el torneo y los patrocinadores.' }),
+    }),
+    previewEnv,
+  );
+  assert.equal(rBudget.status, 402);
+  assert.equal((await rBudget.json()).code, 'BUDGET_EXCEEDED');
+
+  // Restore generous budget and test Auto-Judge approvalMode for owner A3 operational action
+  await worker.fetch(
+    new Request('https://preview.vants.cc/api/v1/settings/governance', {
+      method: 'PATCH',
+      headers: authHdr(),
+      body: JSON.stringify({ maxTokensPerMission: 12000, approvalMode: 'auto_judge' }),
+    }),
+    previewEnv,
+  );
+  const rAutoJudge = await worker.fetch(
+    new Request('https://preview.vants.cc/api/v1/missions', {
+      method: 'POST',
+      headers: { ...authHdr(), 'Idempotency-Key': 'test_auto_judge_a3_00001' },
+      body: JSON.stringify({ objective: 'Publica anuncio oficial en Discord sobre el nuevo split' }),
+    }),
+    previewEnv,
+  );
+  assert.equal(rAutoJudge.status, 202);
+  const dAutoJudge = await rAutoJudge.json();
+  assert.equal(dAutoJudge.status, 'completed');
+  assert.equal(dAutoJudge.policyVerdict, 'approved_auto_judge');
+
+  // 18. Workflow Cron Scheduler Tick + Cloudflare scheduled() handler
+  const rTick = await worker.fetch(new Request('https://preview.vants.cc/api/v1/scheduler/tick', { method: 'POST', headers: authHdr() }), previewEnv);
+  assert.equal(rTick.status, 200);
+  const dTick = await rTick.json();
+  assert.ok(dTick.executedCount >= 1);
+  assert.equal(dTick.heartbeatsRefreshed, 12);
+  await worker.scheduled({ cron: '*/15 * * * *' }, previewEnv, null);
+}
+
+console.log('OK: VANTS.AI.CC Command Preview Gateway — ALL 18 mandatory & enterprise tests passed!');

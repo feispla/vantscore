@@ -111,7 +111,7 @@ export function App() {
     setRoute('agents');
   };
 
-  const handleExecuteMission = async (payload: { objective: string; targetAgent?: string; priority?: string }) => {
+  const handleExecuteMission = async (payload: { objective: string; targetAgent?: string; priority?: string; simulateTimeoutOnce?: boolean }) => {
     const m = await api.createMission(payload);
     setSelectedOrchMissionId(m.missionId);
     await refreshAll();
@@ -196,7 +196,9 @@ export function App() {
         />
       )}
       {route === 'analytics' && <AnalyticsView analytics={analytics} />}
-      {route === 'settings' && <SystemSettings actor={actor} health={health} token={token} onTokenChange={setToken} />}
+      {route === 'settings' && (
+        <SystemSettings actor={actor} health={health} token={token} api={api} onTokenChange={setToken} onRefresh={refreshAll} />
+      )}
     </Shell>
   );
 }

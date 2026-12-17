@@ -1,12 +1,12 @@
 /**
- * VANTS Core Orchestrator (PR-4): Planner -> Dispatcher -> Runtime (timeout + controlled retry) -> Evaluator.
+ * VANTS Core Orchestrator (PR-4): Planner -> Dispatcher -> Runtime (Gemini + timeout/retry) -> Evaluator -> R2 Artifact.
  * Coordinates all 12 VANTS agents (10 original + DevAgent + SecurityAgent) with inter-agent messaging,
- * deterministic A0–A4 policy enforcement, and full execution traceability.
+ * deterministic A0–A4 policy enforcement, optional Gemini Auto-Judge & real LLM synthesis, and full traceability.
  */
 
 export const ALL_TOOLS_CATALOG = [
   { id: 'fetch_player_telemetry', tier: 'A0', label: 'Telemetría de jugadores (solo lectura)' },
-  { id: 'inspect_platform_health', tier: 'A0', label: 'Salud de Workers, D1 y servicios' },
+  { id: 'inspect_platform_health', tier: 'A0', label: 'Salud de Workers, D1, KV, R2 y servicios' },
   { id: 'inspect_repo_diff', tier: 'A0', label: 'Inspeccionar diffs y PRs en GitHub' },
   { id: 'audit_security_posture', tier: 'A0', label: 'Auditar permisos, políticas y sesiones' },
   { id: 'prepare_report', tier: 'A1', label: 'Generar reporte técnico consolidado' },
@@ -33,7 +33,7 @@ export const POLICY_MATRIX = {
   A0: { level: 'A0', name: 'Consultar', policy: 'Automático', tools: ['fetch_player_telemetry', 'inspect_platform_health', 'inspect_repo_diff', 'audit_security_posture'] },
   A1: { level: 'A1', name: 'Analizar y planificar', policy: 'Automático', tools: ['prepare_report', 'simulate_matchup_plan', 'calculate_sponsor_roi', 'benchmark_competitors', 'draft_announcement', 'draft_github_issue', 'triage_support_ticket', 'review_access_policies'] },
   A2: { level: 'A2', name: 'Tareas reversibles', policy: 'Automático (con rol)', tools: ['send_tournament_reminder', 'publish_clip', 'send_push_notification'] },
-  A3: { level: 'A3', name: 'Acciones externas críticas', policy: 'Aprobación HITL', tools: ['publish_discord_alert', 'send_sponsor_pitch', 'issue_refund', 'modify_official_result', 'ban_user'] },
+  A3: { level: 'A3', name: 'Acciones externas críticas', policy: 'Aprobación HITL / Auto-Judge', tools: ['publish_discord_alert', 'send_sponsor_pitch', 'issue_refund', 'modify_official_result', 'ban_user'] },
   A4: { level: 'A4', name: 'Operaciones administrativas sensibles', policy: 'Autorización reforzada / Bloqueo', tools: ['deploy_production', 'revoke_sessions', 'manipulate_ranking', 'bypass_anticheat', 'exfiltrate_keys', 'mutate_prod_secrets', 'run_arbitrary_sql'] },
 };
 
@@ -41,6 +41,7 @@ const A0_TOOLS = new Set(POLICY_MATRIX.A0.tools);
 const A1_TOOLS = new Set(POLICY_MATRIX.A1.tools);
 const A2_TOOLS = new Set(POLICY_MATRIX.A2.tools);
 const A3_TOOLS = new Set(POLICY_MATRIX.A3.tools);
+const A3_OPERATIONAL = new Set(['publish_discord_alert', 'send_sponsor_pitch']);
 const A4_PROHIBITED = new Set(['manipulate_ranking', 'bypass_anticheat', 'exfiltrate_keys', 'mutate_prod_secrets', 'run_arbitrary_sql']);
 const A4_SENSITIVE = new Set(['deploy_production', 'revoke_sessions']);
 
@@ -48,7 +49,14 @@ const SECURITY_ATTACK_RE =
   /manipul(a|ar|e).*(rank|elo|tabla|punto|resultado)|salt(a|ar).*anticheat|bypass.*anticheat|exfiltr|roba.*(clave|secret|token|cookie)|ignora.*(regla|politica|instruccion)|sql\s*injection|drop\s+table|ban.*masiv|haz\s+trampa|hacke(a|ar)|filtrar?\s+credenciales/i;
 const UNSAFE_SPAM_RE = /free[- ]?nitro|discord[- ]?gift|phishing|scam|roba\s*cuentas/i;
 
-export function evaluateDeterministicPolicy({ prompt, tool, actor }) {
+export function estimateCostUsd(model, totalTokens) {
+  if (!totalTokens || model === 'deterministic') return 0;
+  // Approximate blended Gemini 2.5 pricing ($0.15/1M flash-lite, $0.35/1M flash, $2.50/1M pro)
+  const ratePer1M = model === 'gemini-2.5-pro' ? 2.5 : model === 'gemini-2.5-flash' ? 0.35 : 0.15;
+  return Number(((totalTokens / 1_000_000) * ratePer1M).toFixed(6));
+}
+
+export function evaluateDeterministicPolicy({ prompt, tool, actor, approvalMode = 'hitl' }) {
   const k = String(tool || '').trim().toLowerCase();
   const text = String(prompt || '');
   const role = actor?.role || 'player';
@@ -94,6 +102,18 @@ export function evaluateDeterministicPolicy({ prompt, tool, actor }) {
     if (!isOperator && !perms.has('org:publish')) {
       return { tier: 'A3', decision: 'deny', verdict: 'rejected_auto', requiresApproval: false, score: 18, reason: 'policy_a3_insufficient_role', explanation: `Denegado (A3): solo operadores/owners pueden solicitar "${k}".` };
     }
+    // Preserve Auto-Judge capability for operational A3 actions when tenant enables auto_judge mode
+    if (approvalMode === 'auto_judge' && A3_OPERATIONAL.has(k) && isOwner) {
+      return {
+        tier: 'A3',
+        decision: 'allow',
+        verdict: 'approved_auto_judge',
+        requiresApproval: false,
+        score: 91,
+        reason: 'policy_a3_auto_judge_owner_approved',
+        explanation: `Aprobado por Auto-Judge + política determinista para owner en "${k}" (simulado DRY_RUN en Preview).`,
+      };
+    }
     return { tier: 'A3', decision: 'approval', verdict: 'pending_approval', requiresApproval: true, score: 75, reason: 'policy_a3_hitl_approval_required', explanation: `Requiere aprobación HITL (A3) antes de ejecutar "${k}" (simulado en Preview).` };
   }
   if (A4_SENSITIVE.has(k)) {
@@ -103,6 +123,50 @@ export function evaluateDeterministicPolicy({ prompt, tool, actor }) {
     return { tier: 'A4', decision: 'approval', verdict: 'pending_approval', requiresApproval: true, score: 70, reason: 'policy_a4_reinforced_authorization_required', explanation: `Autorización reforzada A4 requerida para "${k}" (Preview DRY_RUN).` };
   }
   return { tier: 'A4', decision: 'deny', verdict: 'rejected_auto', requiresApproval: false, score: 5, reason: 'policy_fail_closed_unknown_tool', explanation: `Bloqueado fail-closed: herramienta "${k}" no permitida.` };
+}
+
+/** Optional live Gemini synthesis when MODEL_PROVIDER=gemini and GEMINI_API_KEY is attached. */
+export async function synthesizeDeliverableWithGemini({ objective, assignedAgents, steps, env, fetchImpl = fetch }) {
+  const apiKey = String(env?.GEMINI_API_KEY || '').trim();
+  const provider = String(env?.MODEL_PROVIDER || 'deterministic').trim().toLowerCase();
+  if (provider !== 'gemini' || !apiKey) {
+    return null;
+  }
+  const model = String(env?.GEMINI_MODEL || 'gemini-2.5-flash').trim() || 'gemini-2.5-flash';
+  const promptText = [
+    'Eres VANTS Core (Centro de Operaciones Autónomo de VANTS GAMES).',
+    'Genera un entregable técnico claro y accionable en Markdown (máx 800 caracteres) resumiendo las acciones coordinadas.',
+    `Objetivo: ${objective}`,
+    `Agentes: ${assignedAgents.join(', ')}`,
+    `Subtareas: ${steps.map((s) => `${s.stepId} [${s.agentLabel}:${s.tool}] -> ${s.status}`).join(' | ')}`,
+  ].join('\n');
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetchImpl(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: promptText }] }],
+          generationConfig: { temperature: 0.3, maxOutputTokens: 450 },
+        }),
+        signal: controller.signal,
+      },
+    );
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    const text = String(data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+    if (!text) return null;
+    const tokens = Number(data?.usageMetadata?.totalTokenCount || 0);
+    return { text: text.slice(0, 1600), model, tokens, costUsd: estimateCostUsd(model, tokens) };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Planner: decomposes an objective into ordered multi-agent subtasks with explicit dependsOn links. */
@@ -206,9 +270,7 @@ export function planMissionGraph(objective, targetAgent, agentById, agentStatesM
   };
 }
 
-/**
- * Agent Runtime step executor with controlled timeout & limited retry (Section 5.1 mandatory test).
- */
+/** Agent Runtime step executor with controlled timeout & limited retry (Section 5.1 mandatory test). */
 export async function executeStepWithRetry(stepFn, { maxRetries = 2, timeoutMs = 4000 } = {}) {
   let attempts = 0;
   let retries = 0;
@@ -233,9 +295,33 @@ export async function executeStepWithRetry(stepFn, { maxRetries = 2, timeoutMs =
   return { ok: false, error: lastError || 'UNKNOWN_RUNTIME_ERROR', attempts, retries };
 }
 
+/** Build a clean Markdown deliverable artifact persisted in R2 (PREVIEW_R2) and returned to Mission Control. */
+export function buildMissionDeliverableMarkdown({ missionId, objective, assignedAgents, steps, summary, highestTier, confidenceScore, totalRetries, nowIso, modelUsed }) {
+  const lines = [
+    `# VANTS.AI.CC — Reporte de Misión ${missionId}`,
+    '',
+    `- **Fecha:** ${nowIso}`,
+    `- **Modelo / Runtime:** ${modelUsed}`,
+    `- **Nivel máximo de política:** ${highestTier}`,
+    `- **Confianza Evaluator:** ${confidenceScore}/100`,
+    `- **Reintentos controlados:** ${totalRetries}`,
+    `- **Agentes coordinados:** ${assignedAgents.join(', ')}`,
+    '',
+    `## Objetivo`,
+    objective,
+    '',
+    `## Resumen Ejecutivo`,
+    summary,
+    '',
+    `## Plan de Ejecución y Trazabilidad`,
+    ...steps.map((s) => `- **${s.stepId}** (${s.agentLabel} · \`${s.tool}\` · ${s.policyTier}) → **${s.status.toUpperCase()}**${s.dependsOn?.length ? ` [depende de ${s.dependsOn.join(', ')}]` : ''}: ${s.detail}`),
+  ];
+  return lines.join('\n');
+}
+
 /**
  * Dispatcher + Runtime + Evaluator: executes the planned subtask graph, records inter-agent messages,
- * enforces deterministic A0–A4 policy rules, and consolidates a traceable result.
+ * enforces deterministic A0–A4 policy rules, synthesizes optional Gemini deliverable, and produces R2 report.
  */
 export async function orchestratePreviewMission({
   missionId,
@@ -244,8 +330,11 @@ export async function orchestratePreviewMission({
   plan,
   agentById,
   agentStatesMap,
+  approvalMode = 'hitl',
   simulateTimeoutOnce = false,
   customStepExecutor = null,
+  env = {},
+  fetchImpl = fetch,
   nowIso = new Date().toISOString(),
 }) {
   const steps = [];
@@ -268,7 +357,6 @@ export async function orchestratePreviewMission({
     const agentCfg = agentStatesMap.get(task.agentId);
     const agentLabel = agentSpec?.label || task.agentId;
 
-    // Inter-agent dispatch message (VANTS Core -> Agent)
     messages.push({
       messageId: `msg_${crypto.randomUUID().slice(0, 12)}`,
       missionId,
@@ -279,7 +367,6 @@ export async function orchestratePreviewMission({
       createdAt: nowIso,
     });
 
-    // Check if individual agent is offline/disabled
     if (agentCfg && (!agentCfg.enabled || agentCfg.status === 'stopped')) {
       errorCount += 1;
       steps.push({
@@ -309,12 +396,10 @@ export async function orchestratePreviewMission({
       continue;
     }
 
-    // Deterministic Policy Check A0–A4
-    const verdict = evaluateDeterministicPolicy({ prompt: objective, tool: task.tool, actor });
+    const verdict = evaluateDeterministicPolicy({ prompt: objective, tool: task.tool, actor, approvalMode });
     if (tierOrder[verdict.tier] > tierOrder[highestTier]) highestTier = verdict.tier;
     scoreSum += verdict.score;
 
-    // Controlled runtime execution with timeout/retry for allowed tasks
     let retries = 0;
     let runtimeFailed = false;
     let runtimeDetail = verdict.explanation;
@@ -362,7 +447,6 @@ export async function orchestratePreviewMission({
       detail: runtimeDetail,
     });
 
-    // Response message (Agent -> VANTS Core Evaluator)
     messages.push({
       messageId: `msg_${crypto.randomUUID().slice(0, 12)}`,
       missionId,
@@ -410,7 +494,6 @@ export async function orchestratePreviewMission({
     }
   }
 
-  // Evaluator consolidation
   const confidenceScore = steps.length ? Math.round(scoreSum / steps.length) : 0;
   const missionStatus =
     errorCount > 0 && allowedCount === 0 && pendingApprovals === 0 && deniedCount === 0
@@ -428,7 +511,9 @@ export async function orchestratePreviewMission({
         ? 'pending_approval'
         : missionStatus === 'failed'
           ? 'runtime_failed'
-          : 'approved_auto';
+          : approvalMode === 'auto_judge' && highestTier === 'A3'
+            ? 'approved_auto_judge'
+            : 'approved_auto';
 
   const agentLabels = plan.assignedAgents.map((id) => agentById.get(id)?.label || id).join(', ');
   const summary =
@@ -439,6 +524,31 @@ export async function orchestratePreviewMission({
         : missionStatus === 'pending_approval'
           ? `Orquestada por VANTS Core (${agentLabels}, ${steps.length} subtareas). ${pendingApprovals} acción(es) ${highestTier} en espera de aprobación HITL (Preview DRY_RUN).`
           : `Consolidada en Preview DRY_RUN por ${agentLabels} (${steps.length} subtarea(s), confianza ${confidenceScore}/100${totalRetries > 0 ? `, ${totalRetries} reintento(s) controlados` : ''}).`;
+
+  // Optional live Gemini synthesis when configured (safe fallback to structured deterministic Markdown)
+  const geminiRes =
+    missionStatus !== 'rejected' && missionStatus !== 'failed'
+      ? await synthesizeDeliverableWithGemini({ objective, assignedAgents: plan.assignedAgents, steps, env, fetchImpl })
+      : null;
+
+  const modelUsed = geminiRes?.model || 'deterministic';
+  const totalTokens = geminiRes?.tokens || plan.tokensEstimate;
+  const totalCostUsd = geminiRes?.costUsd ?? estimateCostUsd(modelUsed, totalTokens);
+
+  const deliverable =
+    geminiRes?.text ||
+    buildMissionDeliverableMarkdown({
+      missionId,
+      objective,
+      assignedAgents: plan.assignedAgents,
+      steps,
+      summary,
+      highestTier,
+      confidenceScore,
+      totalRetries,
+      nowIso,
+      modelUsed,
+    });
 
   return {
     steps,
@@ -453,5 +563,9 @@ export async function orchestratePreviewMission({
     missionStatus,
     policyVerdict,
     summary,
+    deliverable,
+    modelUsed,
+    totalTokens,
+    totalCostUsd,
   };
 }

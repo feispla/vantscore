@@ -1,4 +1,4 @@
--- VANTS.AI.CC Command Preview — Complete Isolated D1 Schema (18 operational tables)
+-- VANTS.AI.CC Command Preview — Complete Isolated D1 Schema (20 operational tables)
 -- Database: vants-gateway-preview-db (100% isolated from production vants-gateway-db)
 
 CREATE TABLE IF NOT EXISTS preview_organizations (
@@ -29,12 +29,37 @@ CREATE TABLE IF NOT EXISTS preview_agent_configs (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS preview_agent_config_versions (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  model TEXT NOT NULL,
+  instructions TEXT NOT NULL,
+  tools_json TEXT NOT NULL,
+  status TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  changed_by TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_preview_agent_versions ON preview_agent_config_versions(agent_id, version DESC);
+
 CREATE TABLE IF NOT EXISTS preview_agent_tools (
   id TEXT PRIMARY KEY,
   agent_id TEXT NOT NULL,
   tool_name TEXT NOT NULL,
   policy_tier TEXT NOT NULL,
   enabled INTEGER NOT NULL DEFAULT 1,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS preview_governance_settings (
+  tenant_id TEXT PRIMARY KEY,
+  daily_budget_usd REAL NOT NULL DEFAULT 5.0,
+  max_tokens_per_mission INTEGER NOT NULL DEFAULT 12000,
+  rate_limit_rpm INTEGER NOT NULL DEFAULT 60,
+  approval_mode TEXT NOT NULL DEFAULT 'hitl',
+  alert_threshold_pct INTEGER NOT NULL DEFAULT 80,
+  updated_by TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
 
@@ -49,6 +74,8 @@ CREATE TABLE IF NOT EXISTS preview_missions (
   language TEXT NOT NULL DEFAULT 'es',
   status TEXT NOT NULL,
   summary TEXT,
+  deliverable TEXT,
+  artifact_key TEXT,
   assigned_agents_json TEXT NOT NULL,
   steps_json TEXT NOT NULL,
   approvals_pending INTEGER NOT NULL DEFAULT 0,
@@ -152,6 +179,9 @@ CREATE TABLE IF NOT EXISTS preview_workflows (
   name TEXT NOT NULL,
   description TEXT NOT NULL,
   trigger_type TEXT NOT NULL,
+  schedule_cron TEXT,
+  max_retries INTEGER NOT NULL DEFAULT 2,
+  notify_on_failure INTEGER NOT NULL DEFAULT 1,
   enabled INTEGER NOT NULL DEFAULT 1,
   version INTEGER NOT NULL DEFAULT 1,
   nodes_json TEXT NOT NULL,

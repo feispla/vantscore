@@ -12,8 +12,10 @@
 import {
   AgentActionSchema,
   AgentPatchSchema,
+  AgentRollbackSchema,
   ApprovalDecisionSchema,
   BusEventIngestSchema,
+  GovernanceSettingsSchema,
   MemoryCreateSchema,
   MissionCreateSchema,
   WorkflowCreateSchema,
@@ -28,8 +30,22 @@ import {
   orchestratePreviewMission,
   planMissionGraph,
 } from './core/orchestrator.js';
+import {
+  createRuntimeInfra,
+  hmacSha256Hex,
+  logStructured,
+  verifyVantsBusHmac,
+} from './core/infra.js';
 
-export { evaluateDeterministicPolicy, ALL_TOOLS_CATALOG, POLICY_MATRIX };
+export { evaluateDeterministicPolicy, ALL_TOOLS_CATALOG, POLICY_MATRIX, hmacSha256Hex, verifyVantsBusHmac };
+
+const DEFAULT_GOVERNANCE = {
+  dailyBudgetUsd: 5.0,
+  maxTokensPerMission: 12000,
+  rateLimitRpm: 60,
+  approvalMode: 'hitl',
+  alertThresholdPct: 80,
+};
 
 export const AGENT_CATALOG = [
   {
@@ -228,12 +244,15 @@ const SEED_WORKFLOWS = [
   {
     workflowId: 'wf_health_sentinel',
     name: 'Vigilancia de Salud y Seguridad',
-    description: 'Evalúa estado de Workers, D1 y políticas A0–A4 cuando se detecta degradación en el ecosistema.',
-    triggerType: 'event:system.health_changed',
+    description: 'Evalúa estado de Workers, D1, KV, R2 y políticas A0–A4 de forma programada o por degradación.',
+    triggerType: 'cron:*/15 * * * *',
+    scheduleCron: '*/15 * * * *',
+    maxRetries: 2,
+    notifyOnFailure: true,
     enabled: true,
     version: 1,
     nodes: [
-      { id: 'n1', type: 'trigger', label: 'system.health_changed' },
+      { id: 'n1', type: 'trigger', label: 'Cron */15m · system.health_changed' },
       { id: 'n2', type: 'agent', label: 'PlatformOpsAgent · Diagnóstico' },
       { id: 'n3', type: 'agent', label: 'SecurityAgent · Auditoría' },
       { id: 'n4', type: 'condition', label: '¿Riesgo >= A3?' },
@@ -246,6 +265,9 @@ const SEED_WORKFLOWS = [
     name: 'Lanzamiento de Torneo LATAM',
     description: 'Coordina TournamentAgent, TacticsAgent y CommunityAgent para preparar apertura de copa con control A3.',
     triggerType: 'manual',
+    scheduleCron: null,
+    maxRetries: 2,
+    notifyOnFailure: true,
     enabled: true,
     version: 1,
     nodes: [
@@ -262,6 +284,9 @@ const SEED_WORKFLOWS = [
     name: 'Revisión de Código y Seguridad (CI)',
     description: 'DevAgent analiza cambios en repositorios y SecurityAgent verifica permisos antes de proponer despliegue.',
     triggerType: 'webhook:github.pull_request',
+    scheduleCron: null,
+    maxRetries: 2,
+    notifyOnFailure: true,
     enabled: true,
     version: 1,
     nodes: [
@@ -347,6 +372,8 @@ function formatZodError(err) {
 
 function createMemoryStore() {
   const agentConfigs = new Map();
+  const agentVersions = new Map();
+  const governanceMap = new Map();
   const missions = new Map();
   const missionMessages = new Map();
   const idem = new Map();
@@ -364,7 +391,7 @@ function createMemoryStore() {
 
   const now0 = new Date().toISOString();
   for (const a of AGENT_CATALOG) {
-    agentConfigs.set(a.id, {
+    const initCfg = {
       agentId: a.id,
       status: 'active',
       enabled: true,
@@ -373,7 +400,9 @@ function createMemoryStore() {
       tools: [...a.tools],
       version: 1,
       updatedAt: now0,
-    });
+    };
+    agentConfigs.set(a.id, initCfg);
+    agentVersions.set(a.id, [{ ...initCfg, changedBy: 'system:seed', createdAt: now0 }]);
   }
 
   function ensureSeed(tenantId) {
@@ -398,8 +427,22 @@ function createMemoryStore() {
     async listAgentConfigs() {
       return new Map(agentConfigs);
     },
-    async saveAgentConfig(cfg) {
+    async saveAgentConfig(cfg, changedBy = 'system') {
       agentConfigs.set(cfg.agentId, cfg);
+      const arr = agentVersions.get(cfg.agentId) || [];
+      arr.unshift({ ...cfg, tools: [...(cfg.tools || [])], changedBy, createdAt: cfg.updatedAt || new Date().toISOString() });
+      agentVersions.set(cfg.agentId, arr.slice(0, 25));
+    },
+    async listAgentVersions(agentId) {
+      return (agentVersions.get(agentId) || []).slice(0, 20);
+    },
+    async getGovernance(tenantId) {
+      return governanceMap.get(tenantId) || { ...DEFAULT_GOVERNANCE, tenantId, updatedBy: 'system:default', updatedAt: now0 };
+    },
+    async saveGovernance(tenantId, next, updatedBy = 'system') {
+      const merged = { ...DEFAULT_GOVERNANCE, ...(governanceMap.get(tenantId) || {}), ...next, tenantId, updatedBy, updatedAt: new Date().toISOString() };
+      governanceMap.set(tenantId, merged);
+      return merged;
     },
     async getIdem(keyHash) {
       return idem.get(keyHash) || null;
@@ -522,7 +565,10 @@ function createMemoryStore() {
       return out;
     },
     async revokeSession(tenantId, userId) {
-      revokedUsers.add(`${tenantId}:${userId}`);
+      revokedUsers.add(`${tenantId}:${String(userId).toLowerCase()}`);
+    },
+    async restoreSession(tenantId, userId) {
+      revokedUsers.delete(`${tenantId}:${String(userId).toLowerCase()}`);
     },
     async listRevokedSessions(tenantId) {
       return [...revokedUsers].filter((x) => x.startsWith(`${tenantId}:`)).map((x) => x.slice(tenantId.length + 1));
@@ -563,9 +609,9 @@ function createD1Store(db) {
         SEED_WORKFLOWS.map((w) =>
           db
             .prepare(
-              'INSERT OR IGNORE INTO preview_workflows (workflow_id, tenant_id, name, description, trigger_type, enabled, version, nodes_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+              'INSERT OR IGNORE INTO preview_workflows (workflow_id, tenant_id, name, description, trigger_type, schedule_cron, max_retries, notify_on_failure, enabled, version, nodes_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             )
-            .bind(`${w.workflowId}_${tenantId.slice(-6)}`, tenantId, w.name, w.description, w.triggerType, w.enabled ? 1 : 0, w.version, JSON.stringify(w.nodes), now, now),
+            .bind(`${w.workflowId}_${tenantId.slice(-6)}`, tenantId, w.name, w.description, w.triggerType, w.scheduleCron || null, w.maxRetries ?? 2, w.notifyOnFailure === false ? 0 : 1, w.enabled ? 1 : 0, w.version, JSON.stringify(w.nodes), now, now),
         ),
       );
     }
@@ -594,6 +640,8 @@ function createD1Store(db) {
     language: r.language,
     status: r.status,
     summary: r.summary || '',
+    deliverable: r.deliverable || '',
+    artifactKey: r.artifact_key || null,
     assignedAgents: JSON.parse(r.assigned_agents_json || '[]'),
     steps: JSON.parse(r.steps_json || '[]'),
     approvalsPending: Number(r.approvals_pending || 0),
@@ -652,14 +700,68 @@ function createD1Store(db) {
       }
       return map;
     },
-    async saveAgentConfig(cfg) {
+    async saveAgentConfig(cfg, changedBy = 'system') {
       await ensureSchema();
+      const now = cfg.updatedAt || new Date().toISOString();
+      await db.batch([
+        db
+          .prepare(
+            'INSERT INTO preview_agent_configs (agent_id, status, enabled, model, instructions, tools_json, version, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(agent_id) DO UPDATE SET status=excluded.status, enabled=excluded.enabled, model=excluded.model, instructions=excluded.instructions, tools_json=excluded.tools_json, version=excluded.version, updated_at=excluded.updated_at',
+          )
+          .bind(cfg.agentId, cfg.status, cfg.enabled ? 1 : 0, cfg.model, cfg.instructions, JSON.stringify(cfg.tools), cfg.version, now),
+        db
+          .prepare(
+            'INSERT OR REPLACE INTO preview_agent_config_versions (id, agent_id, version, model, instructions, tools_json, status, enabled, changed_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          )
+          .bind(`${cfg.agentId}_v${cfg.version}`, cfg.agentId, cfg.version, cfg.model, cfg.instructions, JSON.stringify(cfg.tools), cfg.status, cfg.enabled ? 1 : 0, changedBy, now),
+      ]);
+    },
+    async listAgentVersions(agentId) {
+      const { results } = await db
+        .prepare('SELECT * FROM preview_agent_config_versions WHERE agent_id = ? ORDER BY version DESC LIMIT 20')
+        .bind(agentId)
+        .all()
+        .catch(() => ({ results: [] }));
+      return (results || []).map((r) => ({
+        agentId: r.agent_id,
+        version: Number(r.version),
+        model: r.model,
+        instructions: r.instructions,
+        tools: JSON.parse(r.tools_json || '[]'),
+        status: r.status,
+        enabled: Number(r.enabled) === 1,
+        changedBy: r.changed_by,
+        createdAt: r.created_at,
+      }));
+    },
+    async getGovernance(tenantId) {
+      const r = await db
+        .prepare('SELECT * FROM preview_governance_settings WHERE tenant_id = ?')
+        .bind(tenantId)
+        .first()
+        .catch(() => null);
+      if (!r) return { ...DEFAULT_GOVERNANCE, tenantId, updatedBy: 'system:default', updatedAt: new Date().toISOString() };
+      return {
+        tenantId: r.tenant_id,
+        dailyBudgetUsd: Number(r.daily_budget_usd),
+        maxTokensPerMission: Number(r.max_tokens_per_mission),
+        rateLimitRpm: Number(r.rate_limit_rpm),
+        approvalMode: r.approval_mode || 'hitl',
+        alertThresholdPct: Number(r.alert_threshold_pct || 80),
+        updatedBy: r.updated_by,
+        updatedAt: r.updated_at,
+      };
+    },
+    async saveGovernance(tenantId, next, updatedBy = 'system') {
+      const cur = await this.getGovernance(tenantId);
+      const merged = { ...cur, ...next, tenantId, updatedBy, updatedAt: new Date().toISOString() };
       await db
         .prepare(
-          'INSERT INTO preview_agent_configs (agent_id, status, enabled, model, instructions, tools_json, version, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(agent_id) DO UPDATE SET status=excluded.status, enabled=excluded.enabled, model=excluded.model, instructions=excluded.instructions, tools_json=excluded.tools_json, version=excluded.version, updated_at=excluded.updated_at',
+          'INSERT INTO preview_governance_settings (tenant_id, daily_budget_usd, max_tokens_per_mission, rate_limit_rpm, approval_mode, alert_threshold_pct, updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(tenant_id) DO UPDATE SET daily_budget_usd=excluded.daily_budget_usd, max_tokens_per_mission=excluded.max_tokens_per_mission, rate_limit_rpm=excluded.rate_limit_rpm, approval_mode=excluded.approval_mode, alert_threshold_pct=excluded.alert_threshold_pct, updated_by=excluded.updated_by, updated_at=excluded.updated_at',
         )
-        .bind(cfg.agentId, cfg.status, cfg.enabled ? 1 : 0, cfg.model, cfg.instructions, JSON.stringify(cfg.tools), cfg.version, cfg.updatedAt)
+        .bind(merged.tenantId, merged.dailyBudgetUsd, merged.maxTokensPerMission, merged.rateLimitRpm, merged.approvalMode, merged.alertThresholdPct, merged.updatedBy, merged.updatedAt)
         .run();
+      return merged;
     },
     async getIdem(keyHash) {
       const r = await db.prepare('SELECT mission_id FROM preview_idempotency WHERE key_hash = ?').bind(keyHash).first();
@@ -669,11 +771,11 @@ function createD1Store(db) {
       const batch = [
         db
           .prepare(
-            'INSERT INTO preview_missions (mission_id, tenant_id, actor_sub, source_app, objective, priority, game, language, status, summary, assigned_agents_json, steps_json, approvals_pending, total_tokens, total_cost_usd, duration_ms, retries_count, error_count, confidence_score, policy_tier, policy_verdict, trace_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            'INSERT INTO preview_missions (mission_id, tenant_id, actor_sub, source_app, objective, priority, game, language, status, summary, deliverable, artifact_key, assigned_agents_json, steps_json, approvals_pending, total_tokens, total_cost_usd, duration_ms, retries_count, error_count, confidence_score, policy_tier, policy_verdict, trace_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
           )
           .bind(
             m.missionId, m.tenantId, m.actorSub, m.sourceApp, m.objective, m.priority, m.game || null, m.language,
-            m.status, m.summary, JSON.stringify(m.assignedAgents), JSON.stringify(m.steps), m.approvalsPending,
+            m.status, m.summary, m.deliverable || '', m.artifactKey || null, JSON.stringify(m.assignedAgents), JSON.stringify(m.steps), m.approvalsPending,
             m.totalTokens, m.totalCostUsd, m.durationMs, m.retriesCount || 0, m.errorCount || 0, m.confidenceScore || 0,
             m.policyTier, m.policyVerdict, m.traceId, m.createdAt, m.updatedAt,
           ),
@@ -788,6 +890,9 @@ function createD1Store(db) {
         name: r.name,
         description: r.description,
         triggerType: r.trigger_type,
+        scheduleCron: r.schedule_cron || null,
+        maxRetries: Number(r.max_retries ?? 2),
+        notifyOnFailure: Number(r.notify_on_failure ?? 1) === 1,
         enabled: Number(r.enabled) === 1,
         version: Number(r.version || 1),
         nodes: JSON.parse(r.nodes_json || '[]'),
@@ -806,6 +911,9 @@ function createD1Store(db) {
         name: r.name,
         description: r.description,
         triggerType: r.trigger_type,
+        scheduleCron: r.schedule_cron || null,
+        maxRetries: Number(r.max_retries ?? 2),
+        notifyOnFailure: Number(r.notify_on_failure ?? 1) === 1,
         enabled: Number(r.enabled) === 1,
         version: Number(r.version || 1),
         nodes: JSON.parse(r.nodes_json || '[]'),
@@ -818,9 +926,9 @@ function createD1Store(db) {
     async saveWorkflow(w) {
       await db
         .prepare(
-          'INSERT INTO preview_workflows (workflow_id, tenant_id, name, description, trigger_type, enabled, version, nodes_json, last_run_at, last_status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(workflow_id) DO UPDATE SET name=excluded.name, description=excluded.description, trigger_type=excluded.trigger_type, enabled=excluded.enabled, version=excluded.version, nodes_json=excluded.nodes_json, last_run_at=excluded.last_run_at, last_status=excluded.last_status, updated_at=excluded.updated_at',
+          'INSERT INTO preview_workflows (workflow_id, tenant_id, name, description, trigger_type, schedule_cron, max_retries, notify_on_failure, enabled, version, nodes_json, last_run_at, last_status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(workflow_id) DO UPDATE SET name=excluded.name, description=excluded.description, trigger_type=excluded.trigger_type, schedule_cron=excluded.schedule_cron, max_retries=excluded.max_retries, notify_on_failure=excluded.notify_on_failure, enabled=excluded.enabled, version=excluded.version, nodes_json=excluded.nodes_json, last_run_at=excluded.last_run_at, last_status=excluded.last_status, updated_at=excluded.updated_at',
         )
-        .bind(w.workflowId, w.tenantId, w.name, w.description, w.triggerType, w.enabled ? 1 : 0, w.version, JSON.stringify(w.nodes), w.lastRunAt || null, w.lastStatus || null, w.createdAt, w.updatedAt)
+        .bind(w.workflowId, w.tenantId, w.name, w.description, w.triggerType, w.scheduleCron || null, w.maxRetries ?? 2, w.notifyOnFailure === false ? 0 : 1, w.enabled ? 1 : 0, w.version, JSON.stringify(w.nodes), w.lastRunAt || null, w.lastStatus || null, w.createdAt, w.updatedAt)
         .run();
     },
     async appendWorkflowRun(run) {
@@ -978,9 +1086,18 @@ function createD1Store(db) {
     },
     async revokeSession(tenantId, userId) {
       const now = new Date().toISOString();
+      const norm = String(userId).toLowerCase();
       await db
         .prepare('INSERT INTO preview_users_roles (user_id, organization_id, login, role, permissions_json, revoked, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?) ON CONFLICT(user_id) DO UPDATE SET revoked=1, updated_at=excluded.updated_at')
-        .bind(`${tenantId}:${userId}`, tenantId, userId, 'revoked', '[]', now)
+        .bind(`${tenantId}:${norm}`, tenantId, norm, 'revoked', '[]', now)
+        .run()
+        .catch(() => null);
+    },
+    async restoreSession(tenantId, userId) {
+      const norm = String(userId).toLowerCase();
+      await db
+        .prepare('UPDATE preview_users_roles SET revoked = 0, updated_at = ? WHERE user_id = ?')
+        .bind(new Date().toISOString(), `${tenantId}:${norm}`)
         .run()
         .catch(() => null);
     },
@@ -1012,12 +1129,13 @@ function authenticatePreview(req, url, env) {
   return { actor };
 }
 
-function mergeAgentWithState(spec, cfg, missions, audits) {
+function mergeAgentWithState(spec, cfg, missions, audits, heartbeatAt = null) {
   const st = cfg || { status: 'active', enabled: true, model: spec.model, instructions: spec.instructions, tools: spec.tools, version: 1, updatedAt: null };
   const agentMissions = missions.filter((m) => (m.assignedAgents || []).includes(spec.id));
   const agentAudits = audits.filter((a) => a.agentId === spec.id);
   const completedCount = agentMissions.filter((m) => m.status === 'completed').length;
   const blockedCount = agentAudits.filter((a) => a.policyDecision === 'deny').length;
+  const successRate = agentMissions.length ? Math.round((completedCount / agentMissions.length) * 100) : null;
   return {
     id: spec.id,
     codename: spec.codename,
@@ -1033,10 +1151,12 @@ function mergeAgentWithState(spec, cfg, missions, audits) {
     tools: st.tools,
     version: st.version,
     updatedAt: st.updatedAt,
+    heartbeatAt,
     metrics: {
       missionsAssigned: agentMissions.length,
       missionsCompleted: completedCount,
       actionsBlocked: blockedCount,
+      successRate,
       lastMissionAt: agentMissions[0]?.createdAt || null,
     },
   };
@@ -1128,162 +1248,329 @@ function buildIntegrationsList(env, store, statsMap = {}) {
   ];
 }
 
+async function runSchedulerTick(store, infra, env, tenantId, actorSub, traceId) {
+  await store.ensureInitialized(tenantId);
+  const [workflows, configs] = await Promise.all([store.listWorkflows(tenantId), store.listAgentConfigs()]);
+  const nowIso = new Date().toISOString();
+
+  // Refresh KV heartbeats for all active enabled agents
+  const activeAgentIds = AGENT_CATALOG.filter((a) => {
+    const c = configs.get(a.id);
+    return !c || (c.enabled && c.status === 'active');
+  }).map((a) => a.id);
+  await infra.recordHeartbeats(env, activeAgentIds, nowIso);
+
+  const due = workflows.filter((w) => w.enabled && w.scheduleCron && String(w.scheduleCron).trim().length > 0);
+  const runs = [];
+  for (const wf of due) {
+    const run = {
+      runId: `wfr_${crypto.randomUUID().slice(0, 12)}`,
+      workflowId: wf.workflowId,
+      tenantId,
+      triggeredBy: actorSub,
+      status: 'completed_scheduled_dry_run',
+      stepsExecuted: (wf.nodes || []).length,
+      dryRun: true,
+      summary: `Cron "${wf.scheduleCron}" ejecutó "${wf.name}" v${wf.version} en Preview DRY_RUN (retries<= ${wf.maxRetries ?? 2}).`,
+      startedAt: nowIso,
+      completedAt: nowIso,
+    };
+    await store.appendWorkflowRun(run);
+    await store.saveWorkflow({ ...wf, lastRunAt: nowIso, lastStatus: run.status, updatedAt: nowIso });
+    await store.appendEvent({
+      eventId: `evt_${crypto.randomUUID()}`,
+      tenantId,
+      eventType: 'workflow.scheduled_run',
+      actorId: actorSub,
+      correlationId: traceId,
+      payload: { workflowId: wf.workflowId, scheduleCron: wf.scheduleCron, runId: run.runId, dryRun: true },
+      createdAt: nowIso,
+    });
+    runs.push(run);
+  }
+  return { executedCount: runs.length, heartbeatsRefreshed: activeAgentIds.length, runs, timestamp: nowIso };
+}
+
 export function createCommandPreviewHandler(customStore = null, customStepExecutor = null) {
   const memStore = customStore || createMemoryStore();
+  const infra = createRuntimeInfra();
 
-  return {
-    async fetch(req, env = {}) {
-      const appEnv = String(env.APP_ENV || 'preview').trim().toLowerCase();
-      const dryRun = boolEnv(env.DRY_RUN, true);
-      const externalActionsEnabled = boolEnv(env.EXTERNAL_ACTIONS_ENABLED, false);
-      const brandName = String(env.BRAND_NAME || 'VANTS.AI.CC');
-      const incomingTrace = (req.headers.get('x-trace-id') || '').trim();
-      const traceId = /^[a-zA-Z0-9_-]{8,128}$/.test(incomingTrace) ? incomingTrace : `tr_${crypto.randomUUID()}`;
+  async function handleRequest(req, env = {}, traceId) {
+    const appEnv = String(env.APP_ENV || 'preview').trim().toLowerCase();
+    const dryRun = boolEnv(env.DRY_RUN, true);
+    const externalActionsEnabled = boolEnv(env.EXTERNAL_ACTIONS_ENABLED, false);
+    const brandName = String(env.BRAND_NAME || 'VANTS.AI.CC');
 
-      if (appEnv === 'production' && String(env.PREVIEW_AUTH_MODE || 'fixture').toLowerCase() === 'fixture') {
-        return jsonResp({ code: 'INVALID_PREVIEW_CONFIG', message: 'Fixture auth strictly forbidden in production', traceId }, 500, traceId);
+    if (appEnv === 'production' && String(env.PREVIEW_AUTH_MODE || 'fixture').toLowerCase() === 'fixture') {
+      return jsonResp({ code: 'INVALID_PREVIEW_CONFIG', message: 'Fixture auth strictly forbidden in production', traceId }, 500, traceId);
+    }
+
+    const url = new URL(req.url);
+    const p = url.pathname.replace(/\/+$/, '') || '/';
+    const method = req.method.toUpperCase();
+    const store = env.PREVIEW_DB ? createD1Store(env.PREVIEW_DB) : memStore;
+
+    if (p === '/healthz' && method === 'GET') {
+      return jsonResp({ ok: true, service: 'vants-command-preview', brand: brandName, env: appEnv, dryRun, externalActionsEnabled, agentCount: AGENT_CATALOG.length }, 200, traceId);
+    }
+
+    if (p === '/readyz' && method === 'GET') {
+      return jsonResp(
+        {
+          ok: true,
+          service: 'vants-command-preview',
+          brand: brandName,
+          runtime: 'cloudflare-workers',
+          env: appEnv,
+          isolatedFromProduction: true,
+          dryRun,
+          externalActionsEnabled,
+          storeMode: store.mode,
+          kvBound: Boolean(env.PREVIEW_KV),
+          r2Bound: Boolean(env.PREVIEW_R2),
+          agentCount: AGENT_CATALOG.length,
+          coreAgents: AGENT_CATALOG.filter((a) => a.tier === 'core').length,
+          newAgents: AGENT_CATALOG.filter((a) => a.tier === 'new').map((a) => a.label),
+        },
+        200,
+        traceId,
+      );
+    }
+
+    if (!p.startsWith('/api/')) {
+      if (env.ASSETS && typeof env.ASSETS.fetch === 'function') {
+        return env.ASSETS.fetch(req);
       }
+      return jsonResp({ ok: true, service: 'vants-command-preview', message: 'API ready; static assets binding not attached in test mode.' }, 200, traceId);
+    }
 
-      const url = new URL(req.url);
-      const p = url.pathname.replace(/\/+$/, '') || '/';
-      const method = req.method.toUpperCase();
-      const store = env.PREVIEW_DB ? createD1Store(env.PREVIEW_DB) : memStore;
+    const authRes = authenticatePreview(req, url, env);
+    if (!authRes.actor) {
+      return jsonResp({ code: authRes.error, message: authRes.message, traceId }, authRes.status, traceId);
+    }
+    const actor = authRes.actor;
+    await store.ensureInitialized(actor.tenantId);
 
-      if (p === '/healthz' && method === 'GET') {
-        return jsonResp({ ok: true, service: 'vants-command-preview', brand: brandName, env: appEnv, dryRun, externalActionsEnabled, agentCount: AGENT_CATALOG.length }, 200, traceId);
+    // Enforce real session revocation (KV + D1) for non-owner tokens
+    if (actor.role !== 'platform_owner') {
+      const revokedKv = await infra.isSessionRevoked(env, actor.tenantId, actor);
+      const revokedList = revokedKv ? [] : await store.listRevokedSessions(actor.tenantId);
+      const revokedD1 = revokedList.some((r) => r.toLowerCase() === String(actor.login || '').toLowerCase() || r.toLowerCase() === String(actor.subject || '').toLowerCase());
+      if (revokedKv || revokedD1) {
+        return jsonResp({ code: 'SESSION_REVOKED', message: 'Session has been revoked by platform owner', traceId }, 401, traceId);
       }
+    }
 
-      if (p === '/readyz' && method === 'GET') {
+    // Enforce real distributed KV Rate Limiting (skip SSE reconnect stream)
+    const governance = await store.getGovernance(actor.tenantId);
+    let rlHeaders = {};
+    if (p !== '/api/v1/events/stream') {
+      const rl = await infra.checkRateLimit(env, actor.tenantId, actor.subject, governance.rateLimitRpm);
+      rlHeaders = rl.headers;
+      if (!rl.allowed) {
         return jsonResp(
-          {
-            ok: true,
-            service: 'vants-command-preview',
-            brand: brandName,
-            runtime: 'cloudflare-workers',
-            env: appEnv,
-            isolatedFromProduction: true,
-            dryRun,
-            externalActionsEnabled,
-            storeMode: store.mode,
-            agentCount: AGENT_CATALOG.length,
+          { code: 'RATE_LIMITED', message: `Rate limit exceeded (${rl.limit} req/min). Retry in ${rl.retryAfterSec}s.`, limit: rl.limit, retryAfterSec: rl.retryAfterSec, traceId },
+          429,
+          traceId,
+          rlHeaders,
+        );
+      }
+    }
+
+    const reply = (body, status = 200, extra = {}) => jsonResp(body, status, traceId, { ...rlHeaders, ...extra });
+
+    // GET /api/v1/whoami
+    if (p === '/api/v1/whoami' && method === 'GET') {
+      return reply({ ...actor, env: appEnv, dryRun, externalActionsEnabled, brand: brandName, governance }, 200);
+    }
+
+    // GET /api/v1/tools (catalog for Agent Control tool toggles)
+    if (p === '/api/v1/tools' && method === 'GET') {
+      return reply({ tools: ALL_TOOLS_CATALOG }, 200);
+    }
+
+    // GET / PATCH /api/v1/settings/governance (Cost, Token Budget, Rate Limit, Approval Mode)
+    if (p === '/api/v1/settings/governance' && method === 'GET') {
+      return reply({ governance }, 200);
+    }
+    if (p === '/api/v1/settings/governance' && method === 'PATCH') {
+      if (!actor.permissions.includes('org:admin') && !actor.permissions.includes('org:write')) {
+        return reply({ code: 'FORBIDDEN', message: 'Requires org:write or platform_owner to change governance settings', traceId }, 403);
+      }
+      let rawBody;
+      try { rawBody = await req.json(); } catch { rawBody = null; }
+      const parsed = GovernanceSettingsSchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return reply({ code: 'VALIDATION_ERROR', message: formatZodError(parsed.error), traceId }, 400);
+      }
+      const updated = await store.saveGovernance(actor.tenantId, parsed.data, actor.subject);
+      await store.appendAudit({
+        logId: `aud_${crypto.randomUUID()}`,
+        tenantId: actor.tenantId,
+        missionId: 'system_governance',
+        actorSub: actor.subject,
+        agentId: 'security',
+        tool: 'governance_update',
+        policyTier: 'A4',
+        policyDecision: 'allow',
+        reason: `budget=$${updated.dailyBudgetUsd} maxTokens=${updated.maxTokensPerMission} rpm=${updated.rateLimitRpm} mode=${updated.approvalMode}`,
+        createdAt: updated.updatedAt,
+      });
+      return reply({ ok: true, governance: updated }, 200);
+    }
+
+    // POST /api/v1/scheduler/tick (Manual trigger for Preview Cron Scheduler + KV heartbeats)
+    if (p === '/api/v1/scheduler/tick' && method === 'POST') {
+      if (!actor.permissions.includes('org:write') && !actor.permissions.includes('org:admin')) {
+        return reply({ code: 'FORBIDDEN', message: 'Requires org:write to run scheduler tick', traceId }, 403);
+      }
+      const tickRes = await runSchedulerTick(store, infra, env, actor.tenantId, actor.subject, traceId);
+      return reply({ ok: true, ...tickRes }, 200);
+    }
+
+    // GET /api/v1/system/health
+    if (p === '/api/v1/system/health' && method === 'GET') {
+      const [configs, missions, approvals, audits, events, dlqItems] = await Promise.all([
+        store.listAgentConfigs(),
+        store.listMissions(actor.tenantId, undefined, 100),
+        store.listApprovals(actor.tenantId),
+        store.listAudit(actor.tenantId, 100),
+        store.listEvents(actor.tenantId, 20),
+        store.listDlq(actor.tenantId),
+      ]);
+      const activeAgents = AGENT_CATALOG.filter((a) => {
+        const c = configs.get(a.id);
+        return !c || (c.enabled && c.status === 'active');
+      }).length;
+      const failedDlq = dlqItems.filter((d) => d.status === 'failed').length;
+      return reply(
+        {
+          status: 'online',
+          brand: brandName,
+          env: appEnv,
+          isolatedFromProduction: true,
+          dryRun,
+          externalActionsEnabled,
+          storeMode: store.mode,
+          governance,
+          services: [
+            { id: 'gateway', name: 'VANTS API Gateway (Preview)', status: 'online', latencyMs: 4, detail: `Auth + RBAC + Zod + RateLimit ${governance.rateLimitRpm}rpm + A0–A4` },
+            { id: 'core', name: 'VANTS Core Orchestrator', status: 'online', latencyMs: 6, detail: `${activeAgents}/${AGENT_CATALOG.length} agentes · ${String(env.MODEL_PROVIDER || 'deterministic').toUpperCase()} + Retry` },
+            { id: 'd1', name: 'Cloudflare D1 (Preview DB)', status: 'online', latencyMs: 8, detail: `${store.mode} · 20 tablas` },
+            { id: 'kv', name: 'Cloudflare KV (Estado/Caché)', status: env.PREVIEW_KV ? 'online' : 'not_configured', latencyMs: env.PREVIEW_KV ? 3 : null, detail: env.PREVIEW_KV ? 'PREVIEW_KV · Rate Limits, Heartbeats y Revocaciones' : 'No enlazado (fallback memoria en tests)' },
+            { id: 'r2', name: 'Cloudflare R2 (Archivos/Artefactos)', status: env.PREVIEW_R2 ? 'online' : 'not_configured', latencyMs: env.PREVIEW_R2 ? 9 : null, detail: env.PREVIEW_R2 ? 'vants-command-preview-r2 · Reportes .md/.json' : 'No enlazado (fallback memoria en tests)' },
+            { id: 'scheduler', name: 'Workflow Cron Scheduler', status: 'online', latencyMs: 2, detail: 'Cron */15 * * * * · Preview DRY_RUN' },
+            { id: 'bus', name: 'VANTS-BUS + HMAC + DLQ', status: failedDlq > 0 ? 'degraded' : 'isolated', latencyMs: 0, detail: failedDlq > 0 ? `${failedDlq} evento(s) en DLQ pendientes de reintento` : 'DRY_RUN=true · HMAC-SHA256 + Dedup + DLQ' },
+            { id: 'mcp', name: 'MCP Streamable HTTP', status: 'online', latencyMs: 12, detail: 'https://gateway.vants.cc/mcp' },
+            { id: 'redis', name: 'Redis (Colas efímeras opcionales)', status: env.REDIS_URL ? 'online' : 'not_configured', latencyMs: null, detail: env.REDIS_URL ? 'Conectado' : 'No configurado en Preview (N/A · cubierto por KV+D1)' },
+          ],
+          counts: {
+            totalAgents: AGENT_CATALOG.length,
+            activeAgents,
             coreAgents: AGENT_CATALOG.filter((a) => a.tier === 'core').length,
-            newAgents: AGENT_CATALOG.filter((a) => a.tier === 'new').map((a) => a.label),
+            missions: missions.length,
+            pendingApprovals: approvals.filter((a) => a.status === 'pending').length,
+            auditLogs: audits.length,
+            recentEvents: events.length,
+            dlqFailed: failedDlq,
           },
-          200,
-          traceId,
-        );
-      }
+          timestamp: new Date().toISOString(),
+        },
+        200,
+      );
+    }
 
-      if (!p.startsWith('/api/')) {
-        if (env.ASSETS && typeof env.ASSETS.fetch === 'function') {
-          return env.ASSETS.fetch(req);
-        }
-        return jsonResp({ ok: true, service: 'vants-command-preview', message: 'API ready; static assets binding not attached in test mode.' }, 200, traceId);
-      }
+    // GET /api/v1/agents
+    if (p === '/api/v1/agents' && method === 'GET') {
+      const [configs, missions, audits, heartbeats] = await Promise.all([
+        store.listAgentConfigs(),
+        store.listMissions(actor.tenantId, undefined, 100),
+        store.listAudit(actor.tenantId, 200),
+        infra.getHeartbeats(env, AGENT_CATALOG.map((a) => a.id)),
+      ]);
+      const agents = AGENT_CATALOG.map((spec) => mergeAgentWithState(spec, configs.get(spec.id), missions, audits, heartbeats[spec.id] || null));
+      return reply({ count: agents.length, agents }, 200);
+    }
 
-      const authRes = authenticatePreview(req, url, env);
-      if (!authRes.actor) {
-        return jsonResp({ code: authRes.error, message: authRes.message, traceId }, authRes.status, traceId);
-      }
-      const actor = authRes.actor;
-      await store.ensureInitialized(actor.tenantId);
+    // GET /api/v1/agents/:id/versions & POST /api/v1/agents/:id/rollback
+    const agentVerMatch = p.match(/^\/api\/v1\/agents\/([a-z0-9_]+)\/versions$/);
+    if (agentVerMatch && method === 'GET') {
+      const spec = AGENT_BY_ID.get(agentVerMatch[1]);
+      if (!spec) return reply({ code: 'AGENT_NOT_FOUND', message: 'Agent not found', traceId }, 404);
+      const versions = await store.listAgentVersions(spec.id);
+      return reply({ agentId: spec.id, versions }, 200);
+    }
 
-      // GET /api/v1/whoami
-      if (p === '/api/v1/whoami' && method === 'GET') {
-        return jsonResp({ ...actor, env: appEnv, dryRun, externalActionsEnabled, brand: brandName }, 200, traceId);
+    const agentRbMatch = p.match(/^\/api\/v1\/agents\/([a-z0-9_]+)\/rollback$/);
+    if (agentRbMatch && method === 'POST') {
+      if (!actor.permissions.includes('org:write') && !actor.permissions.includes('org:admin')) {
+        return reply({ code: 'FORBIDDEN', message: 'Requires org:write to rollback agent configuration', traceId }, 403);
       }
+      const spec = AGENT_BY_ID.get(agentRbMatch[1]);
+      if (!spec) return reply({ code: 'AGENT_NOT_FOUND', message: 'Agent not found', traceId }, 404);
+      let rawBody;
+      try { rawBody = await req.json(); } catch { rawBody = null; }
+      const parsed = AgentRollbackSchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return reply({ code: 'VALIDATION_ERROR', message: formatZodError(parsed.error), traceId }, 400);
+      }
+      const [versions, configs] = await Promise.all([store.listAgentVersions(spec.id), store.listAgentConfigs()]);
+      const targetVer = versions.find((v) => v.version === parsed.data.version);
+      if (!targetVer) return reply({ code: 'VERSION_NOT_FOUND', message: `Version v${parsed.data.version} not found`, traceId }, 404);
+      const cur = configs.get(spec.id) || { version: 1 };
+      const nowIso = new Date().toISOString();
+      const restored = {
+        agentId: spec.id,
+        status: targetVer.status,
+        enabled: targetVer.enabled,
+        model: targetVer.model,
+        instructions: targetVer.instructions,
+        tools: [...targetVer.tools],
+        version: Number(cur.version || 1) + 1,
+        updatedAt: nowIso,
+      };
+      await store.saveAgentConfig(restored, `${actor.subject}:rollback_to_v${targetVer.version}`);
+      await store.appendAudit({
+        logId: `aud_${crypto.randomUUID()}`,
+        tenantId: actor.tenantId,
+        missionId: 'system_agent_rollback',
+        actorSub: actor.subject,
+        agentId: spec.id,
+        tool: 'agent_config_rollback',
+        policyTier: 'A2',
+        policyDecision: 'allow',
+        reason: `rollback_to_v${targetVer.version}_as_v${restored.version}`,
+        createdAt: nowIso,
+      });
+      return reply({ ok: true, rolledBackFrom: targetVer.version, agent: mergeAgentWithState(spec, restored, [], []) }, 200);
+    }
 
-      // GET /api/v1/tools (catalog for Agent Control tool toggles)
-      if (p === '/api/v1/tools' && method === 'GET') {
-        return jsonResp({ tools: ALL_TOOLS_CATALOG }, 200, traceId);
-      }
-
-      // GET /api/v1/system/health
-      if (p === '/api/v1/system/health' && method === 'GET') {
-        const [configs, missions, approvals, audits, events, dlqItems] = await Promise.all([
-          store.listAgentConfigs(),
-          store.listMissions(actor.tenantId, undefined, 100),
-          store.listApprovals(actor.tenantId),
-          store.listAudit(actor.tenantId, 100),
-          store.listEvents(actor.tenantId, 20),
-          store.listDlq(actor.tenantId),
-        ]);
-        const activeAgents = AGENT_CATALOG.filter((a) => {
-          const c = configs.get(a.id);
-          return !c || (c.enabled && c.status === 'active');
-        }).length;
-        const failedDlq = dlqItems.filter((d) => d.status === 'failed').length;
-        return jsonResp(
-          {
-            status: 'online',
-            brand: brandName,
-            env: appEnv,
-            isolatedFromProduction: true,
-            dryRun,
-            externalActionsEnabled,
-            storeMode: store.mode,
-            services: [
-              { id: 'gateway', name: 'VANTS API Gateway (Preview)', status: 'online', latencyMs: 4, detail: 'Auth + RBAC + Zod + Policy A0–A4' },
-              { id: 'core', name: 'VANTS Core Orchestrator', status: 'online', latencyMs: 6, detail: `${activeAgents}/${AGENT_CATALOG.length} agentes activos · Timeout + Retry` },
-              { id: 'd1', name: 'Cloudflare D1 (Preview DB)', status: 'online', latencyMs: 8, detail: `${store.mode} · 18 tablas` },
-              { id: 'bus', name: 'VANTS-BUS + DLQ', status: failedDlq > 0 ? 'degraded' : 'isolated', latencyMs: 0, detail: failedDlq > 0 ? `${failedDlq} evento(s) en DLQ pendientes de reintento` : 'DRY_RUN=true · Dedup + DLQ activos' },
-              { id: 'mcp', name: 'MCP Streamable HTTP', status: 'online', latencyMs: 12, detail: 'https://gateway.vants.cc/mcp' },
-              { id: 'kv', name: 'Cloudflare KV (Estado/Caché)', status: env.PREVIEW_KV ? 'online' : 'not_configured', latencyMs: null, detail: env.PREVIEW_KV ? 'Conectado' : 'No enlazado en Preview (N/A)' },
-              { id: 'r2', name: 'Cloudflare R2 (Archivos/Artefactos)', status: env.PREVIEW_R2 ? 'online' : 'not_configured', latencyMs: null, detail: env.PREVIEW_R2 ? 'Conectado' : 'No enlazado en Preview (N/A)' },
-              { id: 'redis', name: 'Redis (Colas efímeras)', status: env.REDIS_URL ? 'online' : 'not_configured', latencyMs: null, detail: env.REDIS_URL ? 'Conectado' : 'No configurado en Preview (N/A)' },
-            ],
-            counts: {
-              totalAgents: AGENT_CATALOG.length,
-              activeAgents,
-              coreAgents: AGENT_CATALOG.filter((a) => a.tier === 'core').length,
-              missions: missions.length,
-              pendingApprovals: approvals.filter((a) => a.status === 'pending').length,
-              auditLogs: audits.length,
-              recentEvents: events.length,
-              dlqFailed: failedDlq,
-            },
-            timestamp: new Date().toISOString(),
-          },
-          200,
-          traceId,
-        );
-      }
-
-      // GET /api/v1/agents
-      if (p === '/api/v1/agents' && method === 'GET') {
-        const [configs, missions, audits] = await Promise.all([
-          store.listAgentConfigs(),
-          store.listMissions(actor.tenantId, undefined, 100),
-          store.listAudit(actor.tenantId, 200),
-        ]);
-        const agents = AGENT_CATALOG.map((spec) => mergeAgentWithState(spec, configs.get(spec.id), missions, audits));
-        return jsonResp({ count: agents.length, agents }, 200, traceId);
-      }
-
-      // GET / PATCH /api/v1/agents/:id
-      const agentMatch = p.match(/^\/api\/v1\/agents\/([a-z0-9_]+)$/);
-      if (agentMatch && method === 'GET') {
-        const spec = AGENT_BY_ID.get(agentMatch[1]);
-        if (!spec) return jsonResp({ code: 'AGENT_NOT_FOUND', message: 'Agent not found', traceId }, 404, traceId);
-        const [configs, missions, audits, memories] = await Promise.all([
-          store.listAgentConfigs(),
-          store.listMissions(actor.tenantId, undefined, 100),
-          store.listAudit(actor.tenantId, 200),
-          store.searchMemories(actor.tenantId, undefined, ''),
-        ]);
-        const agent = mergeAgentWithState(spec, configs.get(spec.id), missions, audits);
-        return jsonResp(
-          {
-            agent,
-            availableTools: ALL_TOOLS_CATALOG,
-            tasks: missions.filter((m) => (m.assignedAgents || []).includes(spec.id)).slice(0, 20),
-            logs: audits.filter((a) => a.agentId === spec.id).slice(0, 30),
-            memories: memories.filter((m) => m.agentId === spec.id || m.category === 'core').slice(0, 20),
-          },
-          200,
-          traceId,
-        );
-      }
+    // GET / PATCH /api/v1/agents/:id
+    const agentMatch = p.match(/^\/api\/v1\/agents\/([a-z0-9_]+)$/);
+    if (agentMatch && method === 'GET') {
+      const spec = AGENT_BY_ID.get(agentMatch[1]);
+      if (!spec) return reply({ code: 'AGENT_NOT_FOUND', message: 'Agent not found', traceId }, 404);
+      const [configs, missions, audits, memories, versions, heartbeats] = await Promise.all([
+        store.listAgentConfigs(),
+        store.listMissions(actor.tenantId, undefined, 100),
+        store.listAudit(actor.tenantId, 200),
+        store.searchMemories(actor.tenantId, undefined, ''),
+        store.listAgentVersions(spec.id),
+        infra.getHeartbeats(env, [spec.id]),
+      ]);
+      const agent = mergeAgentWithState(spec, configs.get(spec.id), missions, audits, heartbeats[spec.id] || null);
+      return reply(
+        {
+          agent,
+          availableTools: ALL_TOOLS_CATALOG,
+          versions,
+          tasks: missions.filter((m) => (m.assignedAgents || []).includes(spec.id)).slice(0, 20),
+          logs: audits.filter((a) => a.agentId === spec.id).slice(0, 30),
+          memories: memories.filter((m) => m.agentId === spec.id || m.category === 'core').slice(0, 20),
+        },
+        200,
+      );
+    }
 
       if (agentMatch && method === 'PATCH') {
         if (!actor.permissions.includes('org:write') && !actor.permissions.includes('org:admin')) {
@@ -1316,7 +1603,7 @@ export function createCommandPreviewHandler(customStore = null, customStepExecut
           version: Number(cur.version || 1) + 1,
           updatedAt: nowIso,
         };
-        await store.saveAgentConfig(updated);
+        await store.saveAgentConfig(updated, actor.subject);
         await store.appendAudit({
           logId: `aud_${crypto.randomUUID()}`,
           tenantId: actor.tenantId,
@@ -1366,7 +1653,7 @@ export function createCommandPreviewHandler(customStore = null, customStepExecut
         if (action === 'enable') { nextEnabled = true; nextStatus = 'active'; }
         if (action === 'disable') { nextEnabled = false; nextStatus = 'disabled'; }
         const updated = { ...cur, status: nextStatus, enabled: nextEnabled, version: Number(cur.version || 1) + 1, updatedAt: nowIso };
-        await store.saveAgentConfig(updated);
+        await store.saveAgentConfig(updated, actor.subject);
         await store.appendAudit({
           logId: `aud_${crypto.randomUUID()}`,
           tenantId: actor.tenantId,
@@ -1464,12 +1751,71 @@ export function createCommandPreviewHandler(customStore = null, customStepExecut
           plan,
           agentById: AGENT_BY_ID,
           agentStatesMap: configs,
+          approvalMode: governance.approvalMode || 'hitl',
           simulateTimeoutOnce: data.simulateTimeoutOnce,
           customStepExecutor,
+          env,
           nowIso,
         });
 
+        // Enforce Cost & Token Budget limits (ChatGPT Reply 1 Sec 6 & PR-6)
+        const existingTodayMissions = await store.listMissions(actor.tenantId, undefined, 200);
+        const todayPrefix = nowIso.slice(0, 10);
+        const dailySpentUsd = existingTodayMissions
+          .filter((m) => String(m.createdAt || '').startsWith(todayPrefix))
+          .reduce((acc, m) => acc + Number(m.totalCostUsd || 0), 0);
+
+        if (plan.tokensEstimate > governance.maxTokensPerMission || dailySpentUsd + exec.totalCostUsd > governance.dailyBudgetUsd) {
+          await store.appendAudit({
+            logId: `aud_${crypto.randomUUID()}`,
+            tenantId: actor.tenantId,
+            missionId,
+            actorSub: actor.subject,
+            agentId: 'security',
+            tool: 'budget_guard',
+            policyTier: 'A4',
+            policyDecision: 'deny',
+            reason: 'budget_or_token_limit_exceeded',
+            createdAt: nowIso,
+          });
+          await store.appendEvent({
+            eventId: `evt_${crypto.randomUUID()}`,
+            tenantId: actor.tenantId,
+            eventType: 'system.budget_exceeded',
+            actorId: actor.subject,
+            correlationId: traceId,
+            payload: { missionId, tokensEstimate: plan.tokensEstimate, maxTokensPerMission: governance.maxTokensPerMission, dailySpentUsd, dailyBudgetUsd: governance.dailyBudgetUsd },
+            createdAt: nowIso,
+          });
+          return reply(
+            {
+              code: 'BUDGET_EXCEEDED',
+              message: `Presupuesto o límite de tokens superado (${plan.tokensEstimate}/${governance.maxTokensPerMission} tokens; $${(dailySpentUsd + exec.totalCostUsd).toFixed(4)}/$${governance.dailyBudgetUsd} USD).`,
+              traceId,
+            },
+            402,
+          );
+        }
+
         const durationMs = Math.max(12, Date.now() - t0 + 16);
+        const artifactInfo = await infra.putMissionArtifact(env, actor.tenantId, missionId, {
+          markdown: exec.deliverable,
+          json: {
+            missionId,
+            objective,
+            status: exec.missionStatus,
+            modelUsed: exec.modelUsed,
+            assignedAgents: plan.assignedAgents,
+            steps: exec.steps,
+            messages: exec.messages,
+            confidenceScore: exec.confidenceScore,
+            totalTokens: exec.totalTokens,
+            totalCostUsd: exec.totalCostUsd,
+            createdAt: nowIso,
+          },
+        });
+        await infra.recordHeartbeats(env, plan.assignedAgents, nowIso);
+
         const mission = {
           missionId,
           tenantId: actor.tenantId,
@@ -1481,11 +1827,13 @@ export function createCommandPreviewHandler(customStore = null, customStepExecut
           language: data.language,
           status: exec.missionStatus,
           summary: exec.summary,
+          deliverable: exec.deliverable,
+          artifactKey: artifactInfo.artifactKey,
           assignedAgents: plan.assignedAgents,
           steps: exec.steps,
           approvalsPending: exec.pendingApprovals,
-          totalTokens: plan.tokensEstimate,
-          totalCostUsd: 0,
+          totalTokens: exec.totalTokens,
+          totalCostUsd: exec.totalCostUsd,
           durationMs,
           retriesCount: exec.totalRetries,
           errorCount: exec.errorCount,
@@ -1513,11 +1861,44 @@ export function createCommandPreviewHandler(customStore = null, customStepExecut
                   : 'mission.completed',
           actorId: actor.subject,
           correlationId: traceId,
-          payload: { missionId, status: exec.missionStatus, agents: plan.assignedAgents, policyTier: exec.highestTier, retries: exec.totalRetries },
+          payload: { missionId, status: exec.missionStatus, agents: plan.assignedAgents, policyTier: exec.highestTier, retries: exec.totalRetries, artifactStorage: artifactInfo.storage },
           createdAt: nowIso,
         });
 
-        return jsonResp({ ...mission, messages: exec.messages }, 202, traceId);
+        return reply({ ...mission, artifactStorage: artifactInfo.storage, messages: exec.messages }, 202);
+      }
+
+      // GET /api/v1/missions/:id/artifact?format=md|json (R2 persisted mission deliverable)
+      const mArtMatch = p.match(/^\/api\/v1\/missions\/([a-zA-Z0-9_-]+)\/artifact$/);
+      if (mArtMatch && method === 'GET') {
+        const m = await store.getMission(mArtMatch[1]);
+        if (!m || m.tenantId !== actor.tenantId) {
+          return reply({ code: 'MISSION_NOT_FOUND', message: 'Mission not found', traceId }, 404);
+        }
+        const fmt = (url.searchParams.get('format') || 'md').toLowerCase() === 'json' ? 'json' : 'md';
+        const art = await infra.getMissionArtifact(env, actor.tenantId, m.missionId, fmt);
+        if (!art) {
+          const fallbackBody = fmt === 'json' ? JSON.stringify(m, null, 2) : m.deliverable || m.summary || `# ${m.missionId}`;
+          return new Response(fallbackBody, {
+            status: 200,
+            headers: {
+              'content-type': fmt === 'json' ? 'application/json; charset=utf-8' : 'text/markdown; charset=utf-8',
+              'x-trace-id': traceId,
+              'x-artifact-storage': 'd1-fallback',
+              ...rlHeaders,
+            },
+          });
+        }
+        return new Response(art.body, {
+          status: 200,
+          headers: {
+            'content-type': art.contentType,
+            'x-trace-id': traceId,
+            'x-artifact-storage': art.storage,
+            'x-artifact-key': art.key,
+            ...rlHeaders,
+          },
+        });
       }
 
       // GET /api/v1/missions/:id
@@ -1650,6 +2031,9 @@ export function createCommandPreviewHandler(customStore = null, customStepExecut
           name: parsed.data.name,
           description: parsed.data.description,
           triggerType: parsed.data.triggerType,
+          scheduleCron: parsed.data.scheduleCron || null,
+          maxRetries: parsed.data.maxRetries ?? 2,
+          notifyOnFailure: parsed.data.notifyOnFailure ?? true,
           enabled: true,
           version: 1,
           nodes: parsed.data.nodes,
@@ -1685,6 +2069,9 @@ export function createCommandPreviewHandler(customStore = null, customStepExecut
           name: parsed.data.name ?? wf.name,
           description: parsed.data.description ?? wf.description,
           triggerType: parsed.data.triggerType ?? wf.triggerType,
+          scheduleCron: parsed.data.scheduleCron !== undefined ? parsed.data.scheduleCron : (wf.scheduleCron || null),
+          maxRetries: parsed.data.maxRetries ?? wf.maxRetries ?? 2,
+          notifyOnFailure: parsed.data.notifyOnFailure ?? wf.notifyOnFailure ?? true,
           enabled: parsed.data.enabled ?? wf.enabled,
           nodes: parsed.data.nodes ?? wf.nodes,
           version: Number(wf.version || 1) + 1,
@@ -1861,13 +2248,28 @@ export function createCommandPreviewHandler(customStore = null, customStepExecut
         );
       }
 
-      // VANTS-BUS Event Ingest (deduplication + DLQ!) & DLQ Management
+      // VANTS-BUS Event Ingest (HMAC-SHA256 verification + deduplication + DLQ!)
       if (p === '/api/v1/events/ingest' && method === 'POST') {
-        let rawBody;
-        try { rawBody = await req.json(); } catch { rawBody = null; }
+        const rawText = await req.text().catch(() => '');
+        const busSecret = String(env.VANTS_BUS_SECRET || '').trim();
+        const sigHdr = req.headers.get('x-vants-signature') || '';
+        const tsHdr = req.headers.get('x-vants-timestamp') || '';
+        if (busSecret || sigHdr) {
+          const check = await verifyVantsBusHmac({
+            secret: busSecret || 'preview-vants-bus-dev-secret',
+            timestampHeader: tsHdr,
+            signatureHeader: sigHdr,
+            rawBody: rawText,
+          });
+          if (!check.ok) {
+            return reply({ code: 'INVALID_BUS_SIGNATURE', message: `VANTS-BUS HMAC verification failed (${check.reason})`, traceId }, 401);
+          }
+        }
+        let rawBody = null;
+        try { rawBody = JSON.parse(rawText); } catch { rawBody = null; }
         const parsed = BusEventIngestSchema.safeParse(rawBody);
         if (!parsed.success) {
-          return jsonResp({ code: 'VALIDATION_ERROR', message: formatZodError(parsed.error), traceId }, 400, traceId);
+          return reply({ code: 'VALIDATION_ERROR', message: formatZodError(parsed.error), traceId }, 400);
         }
         const ev = parsed.data;
         const claimed = await store.claimBusEvent(actor.tenantId, ev.event_id, ev.event_type);
@@ -2010,16 +2412,16 @@ export function createCommandPreviewHandler(customStore = null, customStepExecut
         return jsonResp({ ok: true, approval: res.approval, dryRun: true }, 200, traceId);
       }
 
-      // POST /api/v1/security/sessions/revoke (A4 Owner-only!)
+      // POST /api/v1/security/sessions/revoke & /restore (A4 Owner-only, enforced in KV + D1!)
       if (p === '/api/v1/security/sessions/revoke' && method === 'POST') {
         if (!actor.permissions.includes('org:admin')) {
-          return jsonResp({ code: 'FORBIDDEN', message: 'A4 session revocation requires platform_owner role', traceId }, 403, traceId);
+          return reply({ code: 'FORBIDDEN', message: 'A4 session revocation requires platform_owner role', traceId }, 403);
         }
         let body = {};
         try { body = (await req.json()) || {}; } catch {}
         const targetUser = String(body?.target || 'non-owner-sessions').trim().slice(0, 80);
         const nowIso = new Date().toISOString();
-        await store.revokeSession(actor.tenantId, targetUser);
+        await Promise.all([store.revokeSession(actor.tenantId, targetUser), infra.markSessionRevoked(env, actor.tenantId, targetUser)]);
         await store.appendAudit({
           logId: `aud_${crypto.randomUUID()}`,
           tenantId: actor.tenantId,
@@ -2028,7 +2430,7 @@ export function createCommandPreviewHandler(customStore = null, customStepExecut
           agentId: 'security',
           tool: 'revoke_sessions',
           policyTier: 'A4',
-          policyDecision: 'simulated_dry_run',
+          policyDecision: 'allow',
           reason: `revoked_target:${targetUser}`,
           createdAt: nowIso,
         });
@@ -2038,10 +2440,22 @@ export function createCommandPreviewHandler(customStore = null, customStepExecut
           eventType: 'security.sessions_revoked',
           actorId: actor.subject,
           correlationId: traceId,
-          payload: { target: targetUser, dryRun: true },
+          payload: { target: targetUser, enforcedInKv: Boolean(env.PREVIEW_KV), dryRun: true },
           createdAt: nowIso,
         });
-        return jsonResp({ ok: true, target: targetUser, dryRun: true, revokedAt: nowIso }, 200, traceId);
+        return reply({ ok: true, target: targetUser, enforced: true, dryRun: true, revokedAt: nowIso }, 200);
+      }
+
+      if (p === '/api/v1/security/sessions/restore' && method === 'POST') {
+        if (!actor.permissions.includes('org:admin')) {
+          return reply({ code: 'FORBIDDEN', message: 'A4 session restore requires platform_owner role', traceId }, 403);
+        }
+        let body = {};
+        try { body = (await req.json()) || {}; } catch {}
+        const targetUser = String(body?.target || '').trim().slice(0, 80);
+        if (!targetUser) return reply({ code: 'VALIDATION_ERROR', message: 'target is required', traceId }, 400);
+        await Promise.all([store.restoreSession(actor.tenantId, targetUser), infra.clearSessionRevoked(env, actor.tenantId, targetUser)]);
+        return reply({ ok: true, target: targetUser, restoredAt: new Date().toISOString() }, 200);
       }
 
       if ((p === '/api/v1/security/audit' || p === '/api/v1/audit') && method === 'GET') {
@@ -2181,7 +2595,49 @@ export function createCommandPreviewHandler(customStore = null, customStepExecut
         });
       }
 
-      return jsonResp({ code: 'NOT_FOUND', message: `Route ${method} ${p} not found`, traceId }, 404, traceId);
+      return reply({ code: 'NOT_FOUND', message: `Route ${method} ${p} not found`, traceId }, 404);
+  }
+
+  return {
+    async fetch(req, env = {}) {
+      const t0 = Date.now();
+      const incomingTrace = (req.headers.get('x-trace-id') || '').trim();
+      const traceId = /^[a-zA-Z0-9_-]{8,128}$/.test(incomingTrace) ? incomingTrace : `tr_${crypto.randomUUID()}`;
+      const url = new URL(req.url);
+      try {
+        const res = await handleRequest(req, env, traceId);
+        if (url.pathname.startsWith('/api/')) {
+          logStructured('info', {
+            event: 'gateway_request',
+            traceId,
+            method: req.method,
+            path: url.pathname,
+            status: res.status,
+            latencyMs: Date.now() - t0,
+            env: String(env.APP_ENV || 'preview'),
+          });
+        }
+        return res;
+      } catch (err) {
+        logStructured('error', {
+          event: 'gateway_unhandled_error',
+          traceId,
+          method: req.method,
+          path: url.pathname,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return jsonResp({ code: 'INTERNAL_ERROR', message: 'Unhandled Preview Gateway error', traceId }, 500, traceId);
+      }
+    },
+
+    async scheduled(controller, env = {}, ctx) {
+      const traceId = `cron_${crypto.randomUUID().slice(0, 12)}`;
+      const store = env.PREVIEW_DB ? createD1Store(env.PREVIEW_DB) : memStore;
+      const job = runSchedulerTick(store, infra, env, 'tenant_vants_preview', 'system:cron_scheduler', traceId)
+        .then((res) => logStructured('info', { event: 'cron_scheduler_tick', traceId, cron: controller?.cron || '*/15 * * * *', ...res }))
+        .catch((err) => logStructured('error', { event: 'cron_scheduler_error', traceId, error: err instanceof Error ? err.message : String(err) }));
+      if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(job);
+      else await job;
     },
   };
 }

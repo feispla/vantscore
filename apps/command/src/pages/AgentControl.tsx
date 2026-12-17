@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Bot, Brain, Database, FileText, Play, Power, RotateCcw, Save, Square, Wrench } from 'lucide-react';
-import type { AgentRecord, AuditLogRecord, MemoryEntry, MissionRecord, ToolCatalogItem } from '../types/command';
+import type { AgentConfigVersion, AgentRecord, AuditLogRecord, MemoryEntry, MissionRecord, ToolCatalogItem } from '../types/command';
 import type { createCommandApi } from '../services/api';
 
 type AgentTab = 'overview' | 'brain' | 'tools' | 'memory' | 'tasks' | 'logs';
@@ -19,6 +19,7 @@ export function AgentControl({ agents, selectedAgentId, onSelectAgentId, api, on
   const [detail, setDetail] = useState<{
     agent: AgentRecord;
     availableTools: ToolCatalogItem[];
+    versions: AgentConfigVersion[];
     tasks: MissionRecord[];
     logs: AuditLogRecord[];
     memories: MemoryEntry[];
@@ -72,6 +73,20 @@ export function AgentControl({ agents, selectedAgentId, onSelectAgentId, api, on
       await Promise.all([loadDetail(activeId), onGlobalRefresh()]);
     } catch (err) {
       setNotice({ ok: false, msg: err instanceof Error ? err.message : 'Sin permisos para editar configuración' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRollback(version: number) {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await api.rollbackAgent(activeId, version);
+      setNotice({ ok: true, msg: `Configuración restaurada desde v${res.rolledBackFrom} (nueva v${res.agent.version}).` });
+      await Promise.all([loadDetail(activeId), onGlobalRefresh()]);
+    } catch (err) {
+      setNotice({ ok: false, msg: err instanceof Error ? err.message : 'Error restaurando versión' });
     } finally {
       setBusy(false);
     }
@@ -203,6 +218,11 @@ export function AgentControl({ agents, selectedAgentId, onSelectAgentId, api, on
                   >
                     {current.status}
                   </span>
+                  {current.heartbeatAt && (
+                    <span className="font-mono-tech text-[10px] text-[#28C781]">
+                      KV HB: {new Date(current.heartbeatAt).toLocaleTimeString()}
+                    </span>
+                  )}
                 </div>
                 <p className="text-[12.5px] text-[#929292] mt-1">{current.role}</p>
               </div>
@@ -348,6 +368,34 @@ export function AgentControl({ agents, selectedAgentId, onSelectAgentId, api, on
                 <button type="submit" disabled={busy} className="cmd-btn cmd-btn-primary">
                   <Save className="w-3.5 h-3.5" /> Guardar Brain (D1 Versionado)
                 </button>
+
+                {(detail?.versions || []).length > 0 && (
+                  <div className="pt-4 border-t border-white/[0.08] space-y-2">
+                    <div className="text-[11px] font-mono-tech uppercase text-[#929292]">
+                      Historial de Versiones y Rollback ({detail?.versions.length})
+                    </div>
+                    <div className="space-y-1.5 max-h-[180px] overflow-y-auto">
+                      {(detail?.versions || []).map((v) => (
+                        <div key={v.version} className="cmd-elevated p-2.5 flex items-center justify-between gap-2 flex-wrap font-mono-tech text-[11px]">
+                          <div className="min-w-0">
+                            <strong className="text-[#F5F5F5]">v{v.version}</strong> · {v.model} · {v.tools.length} tools ·{' '}
+                            <span className="text-[#929292]">{v.changedBy}</span>
+                          </div>
+                          {v.version !== current.version && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleRollback(v.version)}
+                              className="cmd-btn !py-1 !px-2 !text-[10.5px]"
+                            >
+                              <RotateCcw className="w-3 h-3" /> Restaurar v{v.version}
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </form>
             )}
 

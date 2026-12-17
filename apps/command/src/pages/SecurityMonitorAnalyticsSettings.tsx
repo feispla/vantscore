@@ -124,8 +124,23 @@ export function SecurityCenter({
         {(security?.revokedSessions || []).length > 0 && (
           <div className="mt-2.5 flex gap-1.5 flex-wrap font-mono-tech text-[10.5px]">
             {(security?.revokedSessions || []).map((u) => (
-              <span key={u} className="px-2 py-0.5 rounded bg-[#EF4444]/10 border border-[#EF4444]/30 text-[#fca5a5]">
+              <span key={u} className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#EF4444]/10 border border-[#EF4444]/30 text-[#fca5a5]">
                 revoked: {u}
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await api.restoreSession(u);
+                      setNotice({ ok: true, text: `Sesión "${u}" restaurada.` });
+                      await onRefresh();
+                    } catch (err) {
+                      setNotice({ ok: false, text: err instanceof Error ? err.message : 'Error restaurando' });
+                    }
+                  }}
+                  className="underline hover:text-white cursor-pointer"
+                >
+                  Restaurar
+                </button>
               </span>
             ))}
           </div>
@@ -402,21 +417,56 @@ export function SystemSettings({
   actor,
   health,
   token,
+  api,
   onTokenChange,
+  onRefresh,
 }: {
   actor: PreviewActor | null;
   health: SystemHealthResponse | null;
   token: string;
+  api: ReturnType<typeof createCommandApi>;
   onTokenChange: (t: string) => void;
+  onRefresh: () => Promise<void>;
 }) {
+  const gov = health?.governance || actor?.governance;
+  const [dailyBudgetUsd, setDailyBudgetUsd] = useState(gov?.dailyBudgetUsd ?? 5);
+  const [maxTokensPerMission, setMaxTokensPerMission] = useState(gov?.maxTokensPerMission ?? 12000);
+  const [rateLimitRpm, setRateLimitRpm] = useState(gov?.rateLimitRpm ?? 60);
+  const [approvalMode, setApprovalMode] = useState<'hitl' | 'auto_judge'>(gov?.approvalMode ?? 'hitl');
+  const [savingGov, setSavingGov] = useState(false);
+  const [govNotice, setGovNotice] = useState<{ ok: boolean; text: string } | null>(null);
+
+  async function saveGovernance(e: React.FormEvent) {
+    e.preventDefault();
+    setSavingGov(true);
+    setGovNotice(null);
+    try {
+      const res = await api.updateGovernance({
+        dailyBudgetUsd: Number(dailyBudgetUsd),
+        maxTokensPerMission: Number(maxTokensPerMission),
+        rateLimitRpm: Number(rateLimitRpm),
+        approvalMode,
+      });
+      setGovNotice({
+        ok: true,
+        text: `Gobernanza guardada en D1: presupuesto $${res.governance.dailyBudgetUsd}/día · ${res.governance.maxTokensPerMission} tok/misión · ${res.governance.rateLimitRpm} req/min · modo ${res.governance.approvalMode.toUpperCase()}.`,
+      });
+      await onRefresh();
+    } catch (err) {
+      setGovNotice({ ok: false, text: err instanceof Error ? err.message : 'Sin permisos para guardar gobernanza' });
+    } finally {
+      setSavingGov(false);
+    }
+  }
+
   const roadmap = [
-    { id: 'PR-0', title: 'Preview Isolation (D1 exclusiva + DRY_RUN + 0 tráfico prod)', done: true },
-    { id: 'PR-1', title: 'Gateway Foundation (Auth, RBAC, Zod, A0–A4, Auditoría, Idempotencia)', done: true },
-    { id: 'PR-2', title: 'Command Center UI (Sidebar 240px, Topbar 64px, métricas reales)', done: true },
-    { id: 'PR-3', title: 'Agent Control (12 agentes + DevAgent + SecurityAgent + 6 pestañas + Tools)', done: true },
-    { id: 'PR-4', title: 'Orchestrator (Planner, Dispatcher, Runtime retry, Mensajes, Evaluator)', done: true },
-    { id: 'PR-5', title: 'Workflows + Integrations (8 nodos, validación, Dedup VANTS-BUS + DLQ)', done: true },
-    { id: 'PR-6', title: 'Monitoring + Security (SSE Last-Event-ID, Revocación A4, Analytics, 12 tests)', done: true },
+    { id: 'PR-0', title: 'Preview Isolation (D1 + KV + R2 exclusivos + DRY_RUN + 0 tráfico prod)', done: true },
+    { id: 'PR-1', title: 'Gateway Foundation (Auth, RBAC, Zod, RateLimit 429, A0–A4, Auditoría, Idempotencia)', done: true },
+    { id: 'PR-2', title: 'Command Center UI (Sidebar 240px, Topbar 64px, Tokens/Coste, métricas reales)', done: true },
+    { id: 'PR-3', title: 'Agent Control (12 agentes + DevAgent + SecurityAgent + 6 pestañas + Rollback)', done: true },
+    { id: 'PR-4', title: 'Orchestrator (Planner, Dispatcher, Gemini+Retry, Mensajes, Evaluator, R2 Artifact)', done: true },
+    { id: 'PR-5', title: 'Workflows + Integrations (8 nodos, Cron Scheduler, HMAC VANTS-BUS + Dedup + DLQ)', done: true },
+    { id: 'PR-6', title: 'Monitoring + Security (SSE Last-Event-ID, Revocación KV A4, Budgets, Load + Playwright)', done: true },
   ];
 
   return (
@@ -426,11 +476,11 @@ export function SystemSettings({
           <h2 className="text-[13px] font-semibold uppercase tracking-[0.08em]">Entorno y Aislamiento (PR-0)</h2>
           <div className="space-y-2 font-mono-tech text-[12px]">
             <div className="cmd-elevated p-2.5 flex justify-between"><span className="text-[#929292]">MARCA VISIBLE</span><span>VANTS.AI.CC · VANTS COMMAND</span></div>
-            <div className="cmd-elevated p-2.5 flex justify-between"><span className="text-[#929292]">DOMINIO PREVIEW</span><span>preview.vants.cc</span></div>
+            <div className="cmd-elevated p-2.5 flex justify-between"><span className="text-[#929292]">DOMINIO PREVIEW</span><span>vants-command-preview.vants.workers.dev</span></div>
             <div className="cmd-elevated p-2.5 flex justify-between"><span className="text-[#929292]">DOMINIO PRODUCCIÓN</span><span>ai.vants.cc (intacto)</span></div>
             <div className="cmd-elevated p-2.5 flex justify-between"><span className="text-[#929292]">MCP PRODUCCIÓN</span><span>gateway.vants.cc/mcp</span></div>
             <div className="cmd-elevated p-2.5 flex justify-between"><span className="text-[#929292]">APP_ENV / DRY_RUN</span><span className="text-[#28C781]">{health?.env || 'preview'} · {String(health?.dryRun ?? true)}</span></div>
-            <div className="cmd-elevated p-2.5 flex justify-between"><span className="text-[#929292]">BASE D1 AISLADA</span><span>vants-gateway-preview-db (18 tablas)</span></div>
+            <div className="cmd-elevated p-2.5 flex justify-between"><span className="text-[#929292]">ALMACENAMIENTO</span><span>D1 (20 tablas) · KV · R2</span></div>
           </div>
         </section>
 
@@ -455,6 +505,69 @@ export function SystemSettings({
           {actor && <div className="cmd-elevated p-3 font-mono-tech text-[11px] text-[#929292]">PERMISOS: {actor.permissions.join(', ')}</div>}
         </section>
       </div>
+
+      {/* Cost, Token Budget & Rate Limit Governance */}
+      <form onSubmit={saveGovernance} className="cmd-panel p-4 space-y-3">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <h2 className="text-[13px] font-semibold uppercase tracking-[0.08em]">Control de Costes, Presupuesto y Rate Limits (D1 + KV)</h2>
+          <span className="font-mono-tech text-[11px] text-[#929292]">Aplicado por el Gateway antes de ejecutar misiones</span>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div>
+            <label className="block text-[10.5px] font-mono-tech uppercase text-[#929292] mb-1">Presupuesto diario (USD)</label>
+            <input
+              type="number"
+              step="0.5"
+              min={0}
+              max={10000}
+              value={dailyBudgetUsd}
+              onChange={(e) => setDailyBudgetUsd(Number(e.target.value))}
+              className="cmd-input w-full px-3 py-1.5 text-[12.5px] font-mono-tech"
+            />
+          </div>
+          <div>
+            <label className="block text-[10.5px] font-mono-tech uppercase text-[#929292] mb-1">Máx. Tokens / Misión</label>
+            <input
+              type="number"
+              min={500}
+              max={200000}
+              value={maxTokensPerMission}
+              onChange={(e) => setMaxTokensPerMission(Number(e.target.value))}
+              className="cmd-input w-full px-3 py-1.5 text-[12.5px] font-mono-tech"
+            />
+          </div>
+          <div>
+            <label className="block text-[10.5px] font-mono-tech uppercase text-[#929292] mb-1">Rate Limit (req / min)</label>
+            <input
+              type="number"
+              min={5}
+              max={600}
+              value={rateLimitRpm}
+              onChange={(e) => setRateLimitRpm(Number(e.target.value))}
+              className="cmd-input w-full px-3 py-1.5 text-[12.5px] font-mono-tech"
+            />
+          </div>
+          <div>
+            <label className="block text-[10.5px] font-mono-tech uppercase text-[#929292] mb-1">Modo Aprobación A3</label>
+            <select
+              value={approvalMode}
+              onChange={(e) => setApprovalMode(e.target.value as 'hitl' | 'auto_judge')}
+              className="cmd-input w-full px-3 py-1.5 text-[12px] font-mono-tech"
+            >
+              <option value="hitl">HITL Estricto (Recomendado)</option>
+              <option value="auto_judge">Auto-Judge + Policy A0–A4</option>
+            </select>
+          </div>
+        </div>
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <button type="submit" disabled={savingGov} className="cmd-btn cmd-btn-primary">
+            {savingGov ? 'Guardando...' : 'Guardar Gobernanza'}
+          </button>
+          {govNotice && (
+            <span className={`font-mono-tech text-[11.5px] ${govNotice.ok ? 'text-[#28C781]' : 'text-[#EF4444]'}`}>{govNotice.text}</span>
+          )}
+        </div>
+      </form>
 
       {/* PR-0..PR-6 Roadmap Verification */}
       <section className="cmd-panel p-4">

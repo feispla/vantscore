@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Columns, Eye, List, Search, X, XCircle } from 'lucide-react';
+import { Check, Columns, Download, Eye, FileText, List, Search, X, XCircle } from 'lucide-react';
 import type { AgentMessageRecord, ApprovalRecord, MissionRecord } from '../types/command';
 import type { createCommandApi } from '../services/api';
 
@@ -23,6 +23,8 @@ export function MissionControl({ missions, api, onGlobalRefresh }: Props) {
   const [selectedId, setSelectedId] = useState<string>(missions[0]?.missionId || '');
   const [detailMessages, setDetailMessages] = useState<AgentMessageRecord[]>([]);
   const [detailApprovals, setDetailApprovals] = useState<ApprovalRecord[]>([]);
+  const [artifactText, setArtifactText] = useState<string | null>(null);
+  const [artifactStorage, setArtifactStorage] = useState<string>('');
   const [notice, setNotice] = useState<string | null>(null);
 
   const filtered = missions.filter((m) => {
@@ -38,6 +40,7 @@ export function MissionControl({ missions, api, onGlobalRefresh }: Props) {
 
   useEffect(() => {
     if (view !== 'detail' || !selected) return;
+    setArtifactText(null);
     let cancelled = false;
     void api
       .getMission(selected.missionId)
@@ -52,6 +55,26 @@ export function MissionControl({ missions, api, onGlobalRefresh }: Props) {
       cancelled = true;
     };
   }, [view, selected?.missionId, api]);
+
+  async function loadArtifact(format: 'md' | 'json', download = false) {
+    if (!selected) return;
+    try {
+      const res = await api.getMissionArtifact(selected.missionId, format);
+      setArtifactText(res.text);
+      setArtifactStorage(res.storage);
+      if (download) {
+        const blob = new Blob([res.text], { type: format === 'json' ? 'application/json' : 'text/markdown' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${selected.missionId}.${format}`;
+        a.click();
+        URL.revokeObjectURL(url);
+      }
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Error descargando artefacto R2');
+    }
+  }
 
   async function handleCancel(id: string) {
     setNotice(null);
@@ -279,6 +302,30 @@ export function MissionControl({ missions, api, onGlobalRefresh }: Props) {
                     ))}
                 </div>
               )}
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="text-[11px] font-mono-tech uppercase text-[#929292]">
+                    Entregable Consolidado (R2 Artifact {artifactStorage ? `· ${artifactStorage}` : ''})
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button type="button" onClick={() => loadArtifact('md', false)} className="cmd-btn !py-1 !text-[11px]">
+                      <FileText className="w-3 h-3" /> Leer R2 (.md)
+                    </button>
+                    <button type="button" onClick={() => loadArtifact('md', true)} className="cmd-btn !py-1 !text-[11px]">
+                      <Download className="w-3 h-3" /> Descargar .md
+                    </button>
+                    <button type="button" onClick={() => loadArtifact('json', true)} className="cmd-btn !py-1 !text-[11px]">
+                      <Download className="w-3 h-3" /> Descargar .json
+                    </button>
+                  </div>
+                </div>
+                {(artifactText || selected.deliverable) && (
+                  <pre className="bg-[#0B0B0C] border border-white/[0.08] rounded-[8px] p-3 font-mono-tech text-[11px] text-[#D4D4D8] whitespace-pre-wrap max-h-[240px] overflow-y-auto">
+                    {artifactText || selected.deliverable}
+                  </pre>
+                )}
+              </div>
 
               <div className="space-y-2">
                 <div className="text-[11px] font-mono-tech uppercase text-[#929292]">Subtareas y timeline de ejecución</div>

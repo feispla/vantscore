@@ -19,6 +19,7 @@ export const ALLOWED_PRIORITIES = ['low', 'normal', 'high', 'critical'];
 export const ALLOWED_MEMORY_CATEGORIES = ['agent', 'core', 'project', 'mission'];
 export const ALLOWED_ACCESS_LEVELS = ['internal', 'owner_only', 'agent_private'];
 export const ALLOWED_NODE_TYPES = ['trigger', 'condition', 'agent', 'tool', 'approval', 'delay', 'webhook', 'output'];
+export const ALLOWED_APPROVAL_MODES = ['hitl', 'auto_judge'];
 
 export const MissionCreateSchema = z
   .object({
@@ -51,6 +52,12 @@ export const AgentActionSchema = z
   })
   .strict();
 
+export const AgentRollbackSchema = z
+  .object({
+    version: z.number().int().min(1).max(10000),
+  })
+  .strict();
+
 export const WorkflowNodeSchema = z.object({
   id: z.string().trim().min(1).max(32),
   type: z.enum(ALLOWED_NODE_TYPES),
@@ -62,6 +69,9 @@ export const WorkflowCreateSchema = z
     name: z.string().trim().min(3).max(120),
     description: z.string().trim().max(500).optional().default('Automatización creada en VANTS Command.'),
     triggerType: z.string().trim().min(2).max(64).optional().default('manual'),
+    scheduleCron: z.string().trim().max(64).nullable().optional(),
+    maxRetries: z.number().int().min(0).max(5).optional().default(2),
+    notifyOnFailure: z.boolean().optional().default(true),
     nodes: z.array(WorkflowNodeSchema).min(2).max(16),
   })
   .strict();
@@ -71,6 +81,9 @@ export const WorkflowPatchSchema = z
     name: z.string().trim().min(3).max(120).optional(),
     description: z.string().trim().max(500).optional(),
     triggerType: z.string().trim().min(2).max(64).optional(),
+    scheduleCron: z.string().trim().max(64).nullable().optional(),
+    maxRetries: z.number().int().min(0).max(5).optional(),
+    notifyOnFailure: z.boolean().optional(),
     enabled: z.boolean().optional(),
     nodes: z.array(WorkflowNodeSchema).min(2).max(16).optional(),
   })
@@ -91,6 +104,16 @@ export const ApprovalDecisionSchema = z
   .object({
     decision: z.enum(['approve', 'reject']),
     note: z.string().trim().max(500).optional(),
+  })
+  .strict();
+
+export const GovernanceSettingsSchema = z
+  .object({
+    dailyBudgetUsd: z.number().min(0).max(10000).optional(),
+    maxTokensPerMission: z.number().int().min(500).max(200000).optional(),
+    rateLimitRpm: z.number().int().min(5).max(600).optional(),
+    approvalMode: z.enum(ALLOWED_APPROVAL_MODES).optional(),
+    alertThresholdPct: z.number().int().min(10).max(100).optional(),
   })
   .strict();
 

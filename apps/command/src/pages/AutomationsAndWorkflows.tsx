@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { AlertTriangle, ArrowDown, ArrowRight, ArrowUp, CheckCircle2, Edit3, Play, Plus, Power, Save, Trash2 } from 'lucide-react';
+import { AlertTriangle, ArrowDown, ArrowRight, ArrowUp, CheckCircle2, Clock, Edit3, Play, Plus, Power, Save, Trash2 } from 'lucide-react';
 import type { WorkflowNode, WorkflowRecord, WorkflowRunRecord } from '../types/command';
 import type { createCommandApi } from '../services/api';
 
@@ -61,8 +61,37 @@ export function AutomationStudio({
     }
   }
 
+  async function runSchedulerNow() {
+    setBusyId('scheduler_tick');
+    setNotice(null);
+    try {
+      const res = await api.runSchedulerTick();
+      setNotice({
+        ok: true,
+        text: `Scheduler Tick completado: ${res.executedCount} workflow(s) programados ejecutados en Preview DRY_RUN · ${res.heartbeatsRefreshed} heartbeats actualizados en KV.`,
+      });
+      await onRefresh();
+    } catch (err) {
+      setNotice({ ok: false, text: err instanceof Error ? err.message : 'Error ejecutando scheduler' });
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   return (
     <div className="space-y-4">
+      <div className="cmd-panel p-3.5 flex items-center justify-between gap-2 flex-wrap">
+        <div className="flex items-center gap-2 text-[12px] text-[#929292]">
+          <Clock className="w-4 h-4 text-[#E52332]" />
+          <span>
+            <strong className="text-[#F5F5F5]">Cron Scheduler activo:</strong> <span className="font-mono-tech">*/15 * * * *</span> (Preview DRY_RUN + KV Heartbeats)
+          </span>
+        </div>
+        <button type="button" disabled={busyId === 'scheduler_tick'} onClick={runSchedulerNow} className="cmd-btn cmd-btn-primary !py-1.5 !text-[11.5px]">
+          <Play className="w-3.5 h-3.5" /> Ejecutar Scheduler Tick
+        </button>
+      </div>
+
       {notice && (
         <div
           className={`p-3 rounded-[8px] border font-mono-tech text-[12px] ${
@@ -82,6 +111,7 @@ export function AutomationStudio({
                   <h3 className="text-[14px] font-semibold">{wf.name}</h3>
                   <div className="font-mono-tech text-[10.5px] text-[#929292] mt-0.5">
                     v{wf.version} · Trigger: {wf.triggerType}
+                    {wf.scheduleCron ? ` · Cron: ${wf.scheduleCron}` : ''} · Retries: {wf.maxRetries ?? 2}
                   </div>
                 </div>
                 <span
@@ -167,6 +197,9 @@ export function WorkflowBuilder({
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [triggerType, setTriggerType] = useState('manual');
+  const [scheduleCron, setScheduleCron] = useState('');
+  const [maxRetries, setMaxRetries] = useState(2);
+  const [notifyOnFailure, setNotifyOnFailure] = useState(true);
   const [nodes, setNodes] = useState<WorkflowNode[]>([
     { id: 'n1', type: 'trigger', label: 'Trigger Manual' },
     { id: 'n2', type: 'agent', label: 'DevAgent · Verificar repositorio' },
@@ -183,6 +216,9 @@ export function WorkflowBuilder({
       setName(editingWorkflow.name);
       setDescription(editingWorkflow.description);
       setTriggerType(editingWorkflow.triggerType);
+      setScheduleCron(editingWorkflow.scheduleCron || '');
+      setMaxRetries(editingWorkflow.maxRetries ?? 2);
+      setNotifyOnFailure(editingWorkflow.notifyOnFailure !== false);
       setNodes(editingWorkflow.nodes);
     }
   }, [editingWorkflow]);
@@ -217,12 +253,23 @@ export function WorkflowBuilder({
           name: name.trim(),
           description: description.trim(),
           triggerType,
+          scheduleCron: scheduleCron.trim() || null,
+          maxRetries,
+          notifyOnFailure,
           nodes,
         });
         setNotice({ ok: true, text: `Workflow actualizado a v${res.workflow.version} (${res.workflow.workflowId}).` });
         onClearEditing();
       } else {
-        const res = await api.createWorkflow({ name: name.trim(), description: description.trim(), triggerType, nodes });
+        const res = await api.createWorkflow({
+          name: name.trim(),
+          description: description.trim(),
+          triggerType,
+          scheduleCron: scheduleCron.trim() || null,
+          maxRetries,
+          notifyOnFailure,
+          nodes,
+        });
         setNotice({ ok: true, text: `Workflow "${res.workflow.name}" guardado en D1 (${res.workflow.workflowId}).` });
       }
       setName('');
@@ -267,6 +314,34 @@ export function WorkflowBuilder({
             <option value="webhook:github.pull_request">webhook:github.pull_request</option>
           </select>
         </div>
+
+        <div className="grid grid-cols-2 gap-2.5">
+          <div>
+            <label className="block text-[11px] font-mono-tech uppercase text-[#929292] mb-1">Horario Cron (opcional)</label>
+            <input
+              value={scheduleCron}
+              onChange={(e) => setScheduleCron(e.target.value)}
+              placeholder="Ej. */15 * * * *"
+              className="cmd-input w-full px-3 py-1.5 text-[12px] font-mono-tech"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] font-mono-tech uppercase text-[#929292] mb-1">Reintentos máx.</label>
+            <input
+              type="number"
+              min={0}
+              max={5}
+              value={maxRetries}
+              onChange={(e) => setMaxRetries(Number(e.target.value))}
+              className="cmd-input w-full px-3 py-1.5 text-[12px] font-mono-tech"
+            />
+          </div>
+        </div>
+
+        <label className="flex items-center gap-2 text-[12px] text-[#929292] cursor-pointer">
+          <input type="checkbox" checked={notifyOnFailure} onChange={(e) => setNotifyOnFailure(e.target.checked)} className="accent-[#E52332]" />
+          Emitir alerta y enviar a DLQ en caso de fallo
+        </label>
 
         {/* Live Validation Banner */}
         <div
