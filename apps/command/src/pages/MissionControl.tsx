@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
-import { Columns, Eye, List, XCircle } from 'lucide-react';
-import type { MissionRecord } from '../types/command';
+import React, { useEffect, useState } from 'react';
+import { Check, Columns, Eye, List, Search, X, XCircle } from 'lucide-react';
+import type { AgentMessageRecord, ApprovalRecord, MissionRecord } from '../types/command';
 import type { createCommandApi } from '../services/api';
 
 interface Props {
@@ -18,10 +18,40 @@ const KANBAN_COLS: { id: MissionRecord['status']; label: string; color: string }
 
 export function MissionControl({ missions, api, onGlobalRefresh }: Props) {
   const [view, setView] = useState<'table' | 'kanban' | 'detail'>('table');
+  const [statusFilter, setStatusFilter] = useState('');
+  const [query, setQuery] = useState('');
   const [selectedId, setSelectedId] = useState<string>(missions[0]?.missionId || '');
+  const [detailMessages, setDetailMessages] = useState<AgentMessageRecord[]>([]);
+  const [detailApprovals, setDetailApprovals] = useState<ApprovalRecord[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const selected = missions.find((m) => m.missionId === selectedId) || missions[0] || null;
+  const filtered = missions.filter((m) => {
+    if (statusFilter && m.status !== statusFilter) return false;
+    if (query.trim()) {
+      const q = query.trim().toLowerCase();
+      return m.objective.toLowerCase().includes(q) || m.missionId.toLowerCase().includes(q) || m.assignedAgents.some((a) => a.includes(q));
+    }
+    return true;
+  });
+
+  const selected = missions.find((m) => m.missionId === selectedId) || filtered[0] || missions[0] || null;
+
+  useEffect(() => {
+    if (view !== 'detail' || !selected) return;
+    let cancelled = false;
+    void api
+      .getMission(selected.missionId)
+      .then((res) => {
+        if (!cancelled) {
+          setDetailMessages(res.messages || []);
+          setDetailApprovals(res.approvals || []);
+        }
+      })
+      .catch(() => null);
+    return () => {
+      cancelled = true;
+    };
+  }, [view, selected?.missionId, api]);
 
   async function handleCancel(id: string) {
     setNotice(null);
@@ -34,12 +64,23 @@ export function MissionControl({ missions, api, onGlobalRefresh }: Props) {
     }
   }
 
+  async function handleApproval(approvalId: string, decision: 'approve' | 'reject') {
+    setNotice(null);
+    try {
+      await api.decideApproval(approvalId, decision, `${decision} desde Mission Control`);
+      setNotice(`Aprobación ${approvalId}: ${decision.toUpperCase()} registrada.`);
+      await onGlobalRefresh();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Error al decidir aprobación');
+    }
+  }
+
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between gap-2 flex-wrap">
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 flex-wrap">
           <button type="button" onClick={() => setView('table')} className={`cmd-btn ${view === 'table' ? '!border-[#E52332] !text-white' : ''}`}>
-            <List className="w-3.5 h-3.5" /> Tabla ({missions.length})
+            <List className="w-3.5 h-3.5" /> Tabla ({filtered.length})
           </button>
           <button type="button" onClick={() => setView('kanban')} className={`cmd-btn ${view === 'kanban' ? '!border-[#E52332] !text-white' : ''}`}>
             <Columns className="w-3.5 h-3.5" /> Kanban
@@ -48,8 +89,29 @@ export function MissionControl({ missions, api, onGlobalRefresh }: Props) {
             <Eye className="w-3.5 h-3.5" /> Detalle de ejecución
           </button>
         </div>
-        {notice && <span className="font-mono-tech text-[11.5px] text-[#F0AE43]">{notice}</span>}
+
+        <div className="flex items-center gap-2 flex-wrap">
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-[#929292] absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <input
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Filtrar misiones..."
+              className="cmd-input pl-8 pr-2.5 py-1.5 text-[12px] w-48"
+            />
+          </div>
+          <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="cmd-input px-2.5 py-1.5 text-[11.5px] font-mono-tech">
+            <option value="">Todos los estados</option>
+            <option value="pending_approval">HITL Pending</option>
+            <option value="completed">Completed</option>
+            <option value="rejected">Rejected</option>
+            <option value="cancelled">Cancelled</option>
+            <option value="failed">Failed</option>
+          </select>
+        </div>
       </div>
+
+      {notice && <div className="cmd-elevated p-2.5 font-mono-tech text-[11.5px] text-[#F0AE43]">{notice}</div>}
 
       {view === 'table' && (
         <div className="cmd-panel overflow-x-auto">
@@ -67,14 +129,14 @@ export function MissionControl({ missions, api, onGlobalRefresh }: Props) {
               </tr>
             </thead>
             <tbody>
-              {missions.length === 0 ? (
+              {filtered.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="p-6 text-center text-[#929292]">
-                    No hay misiones registradas en D1 Preview todavía.
+                    No hay misiones para este filtro en D1 Preview.
                   </td>
                 </tr>
               ) : (
-                missions.map((m) => (
+                filtered.map((m) => (
                   <tr key={m.missionId} className="border-b border-white/[0.05] hover:bg-white/[0.02]">
                     <td className="p-3 font-mono-tech text-[11px] text-[#929292] whitespace-nowrap">{m.missionId.slice(0, 14)}…</td>
                     <td className="p-3 max-w-[320px] truncate text-[#F5F5F5]">{m.objective}</td>
@@ -87,7 +149,7 @@ export function MissionControl({ missions, api, onGlobalRefresh }: Props) {
                             ? 'text-[#28C781]'
                             : m.status === 'pending_approval'
                               ? 'text-[#F0AE43]'
-                              : m.status === 'rejected'
+                              : m.status === 'rejected' || m.status === 'failed'
                                 ? 'text-[#EF4444]'
                                 : 'text-[#929292]'
                         }
@@ -127,7 +189,7 @@ export function MissionControl({ missions, api, onGlobalRefresh }: Props) {
       {view === 'kanban' && (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3.5">
           {KANBAN_COLS.map((col) => {
-            const list = missions.filter((m) => m.status === col.id);
+            const list = filtered.filter((m) => m.status === col.id);
             return (
               <div key={col.id} className="cmd-panel p-3.5 flex flex-col gap-2.5 min-h-[300px]">
                 <div className="flex items-center justify-between pb-2 border-b border-white/[0.08]">
@@ -185,28 +247,67 @@ export function MissionControl({ missions, api, onGlobalRefresh }: Props) {
                 )}
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 font-mono-tech text-[11.5px]">
-                <div className="cmd-elevated p-2.5"><div className="text-[10px] text-[#929292]">SOLICITANTE</div><div className="mt-1">{selected.actorSub}</div></div>
+              <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5 font-mono-tech text-[11px]">
+                <div className="cmd-elevated p-2.5"><div className="text-[10px] text-[#929292]">SOLICITANTE</div><div className="mt-1 truncate">{selected.actorSub}</div></div>
                 <div className="cmd-elevated p-2.5"><div className="text-[10px] text-[#929292]">PRIORIDAD</div><div className="mt-1 uppercase">{selected.priority}</div></div>
-                <div className="cmd-elevated p-2.5"><div className="text-[10px] text-[#929292]">POLÍTICA</div><div className="mt-1">{selected.policyTier} · {selected.policyVerdict}</div></div>
+                <div className="cmd-elevated p-2.5"><div className="text-[10px] text-[#929292]">POLÍTICA</div><div className="mt-1">{selected.policyTier}</div></div>
                 <div className="cmd-elevated p-2.5"><div className="text-[10px] text-[#929292]">TOKENS / COSTE</div><div className="mt-1">{selected.totalTokens} · ${selected.totalCostUsd.toFixed(2)}</div></div>
                 <div className="cmd-elevated p-2.5"><div className="text-[10px] text-[#929292]">DURACIÓN</div><div className="mt-1">{selected.durationMs}ms</div></div>
+                <div className="cmd-elevated p-2.5"><div className="text-[10px] text-[#929292]">REINTENTOS</div><div className="mt-1">{selected.retriesCount || 0}</div></div>
               </div>
 
+              {detailApprovals.filter((a) => a.status === 'pending').length > 0 && (
+                <div className="space-y-2">
+                  <div className="text-[11px] font-mono-tech uppercase text-[#F0AE43]">Aprobaciones HITL pendientes</div>
+                  {detailApprovals
+                    .filter((a) => a.status === 'pending')
+                    .map((ap) => (
+                      <div key={ap.approvalId} className="cmd-elevated p-3 flex items-center justify-between gap-2 flex-wrap border-[#F0AE43]/30">
+                        <span className="text-[12px]">
+                          <strong className="font-mono-tech text-[#E52332] mr-2">{ap.policyTier}</strong>
+                          {ap.label} (<span className="font-mono-tech text-[#929292]">{ap.tool}</span>)
+                        </span>
+                        <div className="flex gap-2">
+                          <button type="button" onClick={() => handleApproval(ap.approvalId, 'approve')} className="cmd-btn cmd-btn-ok !py-1">
+                            <Check className="w-3.5 h-3.5" /> Aprobar (Dry-Run)
+                          </button>
+                          <button type="button" onClick={() => handleApproval(ap.approvalId, 'reject')} className="cmd-btn cmd-btn-danger !py-1">
+                            <X className="w-3.5 h-3.5" /> Rechazar
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                </div>
+              )}
+
               <div className="space-y-2">
-                <div className="text-[11px] font-mono-tech uppercase text-[#929292]">Subtareas ejecutadas</div>
+                <div className="text-[11px] font-mono-tech uppercase text-[#929292]">Subtareas y timeline de ejecución</div>
                 {selected.steps.map((s) => (
                   <div key={s.stepId} className="cmd-elevated p-3 flex items-start justify-between gap-2">
                     <div>
                       <div className="text-[12.5px] font-semibold">
                         {s.stepId.toUpperCase()} · {s.agentLabel} · <span className="font-mono-tech text-[#929292]">{s.tool}</span>
                       </div>
+                      {s.dependsOn && s.dependsOn.length > 0 && (
+                        <div className="font-mono-tech text-[10px] text-[#929292]">dependsOn: {s.dependsOn.join(', ')}</div>
+                      )}
                       <p className="text-[12px] text-[#929292] mt-0.5">{s.detail}</p>
                     </div>
                     <span className="font-mono-tech text-[10.5px] uppercase px-2 py-0.5 rounded border border-white/10">{s.status}</span>
                   </div>
                 ))}
               </div>
+
+              {detailMessages.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-mono-tech uppercase text-[#929292]">Mensajes internos de agentes</div>
+                  {detailMessages.map((msg) => (
+                    <div key={msg.messageId} className="cmd-elevated p-2.5 font-mono-tech text-[11px]">
+                      <span className="text-[#E52332]">{msg.fromAgent}</span> → <span className="text-[#28C781]">{msg.toAgent}</span> · {msg.summary}
+                    </div>
+                  ))}
+                </div>
+              )}
             </>
           )}
         </div>

@@ -1,5 +1,22 @@
--- VANTS Command Preview (Isolated D1 Schema — vants-gateway-preview-db)
--- Zero shared tables or bindings with production vants-gateway-db.
+-- VANTS.AI.CC Command Preview — Complete Isolated D1 Schema (18 operational tables)
+-- Database: vants-gateway-preview-db (100% isolated from production vants-gateway-db)
+
+CREATE TABLE IF NOT EXISTS preview_organizations (
+  organization_id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  env TEXT NOT NULL DEFAULT 'preview',
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS preview_users_roles (
+  user_id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL,
+  login TEXT NOT NULL,
+  role TEXT NOT NULL,
+  permissions_json TEXT NOT NULL,
+  revoked INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS preview_agent_configs (
   agent_id TEXT PRIMARY KEY,
@@ -9,6 +26,15 @@ CREATE TABLE IF NOT EXISTS preview_agent_configs (
   instructions TEXT NOT NULL,
   tools_json TEXT NOT NULL,
   version INTEGER NOT NULL DEFAULT 1,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS preview_agent_tools (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL,
+  tool_name TEXT NOT NULL,
+  policy_tier TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
   updated_at TEXT NOT NULL
 );
 
@@ -29,6 +55,9 @@ CREATE TABLE IF NOT EXISTS preview_missions (
   total_tokens INTEGER NOT NULL DEFAULT 0,
   total_cost_usd REAL NOT NULL DEFAULT 0,
   duration_ms INTEGER NOT NULL DEFAULT 0,
+  retries_count INTEGER NOT NULL DEFAULT 0,
+  error_count INTEGER NOT NULL DEFAULT 0,
+  confidence_score INTEGER NOT NULL DEFAULT 0,
   policy_tier TEXT NOT NULL DEFAULT 'A1',
   policy_verdict TEXT NOT NULL DEFAULT 'approved_auto',
   trace_id TEXT NOT NULL,
@@ -36,6 +65,45 @@ CREATE TABLE IF NOT EXISTS preview_missions (
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_preview_missions_tenant ON preview_missions(tenant_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS preview_mission_steps (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL,
+  tenant_id TEXT NOT NULL,
+  step_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  tool TEXT NOT NULL,
+  depends_on_json TEXT NOT NULL,
+  policy_tier TEXT NOT NULL,
+  status TEXT NOT NULL,
+  retries INTEGER NOT NULL DEFAULT 0,
+  detail TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_preview_steps_mission ON preview_mission_steps(mission_id);
+
+CREATE TABLE IF NOT EXISTS preview_mission_runs (
+  run_id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL,
+  tenant_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  retries INTEGER NOT NULL DEFAULT 0,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  started_at TEXT NOT NULL,
+  completed_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS preview_agent_messages (
+  message_id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL,
+  tenant_id TEXT NOT NULL,
+  from_agent TEXT NOT NULL,
+  to_agent TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_preview_agent_msgs_mission ON preview_agent_messages(mission_id, created_at ASC);
 
 CREATE TABLE IF NOT EXISTS preview_idempotency (
   key_hash TEXT PRIMARY KEY,
@@ -121,6 +189,16 @@ CREATE TABLE IF NOT EXISTS preview_memory_entries (
 );
 CREATE INDEX IF NOT EXISTS idx_preview_memory_tenant ON preview_memory_entries(tenant_id, category, updated_at DESC);
 
+CREATE TABLE IF NOT EXISTS preview_integrations (
+  integration_id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  last_event_at TEXT,
+  error_count INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS preview_system_events (
   event_id TEXT PRIMARY KEY,
   tenant_id TEXT NOT NULL,
@@ -131,3 +209,25 @@ CREATE TABLE IF NOT EXISTS preview_system_events (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_preview_events_tenant ON preview_system_events(tenant_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS preview_event_dedup (
+  event_key TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  received_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS preview_dead_letter_events (
+  dlq_id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  source TEXT NOT NULL,
+  error_reason TEXT NOT NULL,
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'failed',
+  payload_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_preview_dlq_tenant ON preview_dead_letter_events(tenant_id, created_at DESC);

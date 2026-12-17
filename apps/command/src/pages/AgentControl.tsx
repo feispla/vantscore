@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Bot, Brain, Database, FileText, Play, Power, RotateCcw, Save, Square, Wrench } from 'lucide-react';
-import type { AgentRecord, AuditLogRecord, MemoryEntry, MissionRecord } from '../types/command';
+import type { AgentRecord, AuditLogRecord, MemoryEntry, MissionRecord, ToolCatalogItem } from '../types/command';
 import type { createCommandApi } from '../services/api';
 
 type AgentTab = 'overview' | 'brain' | 'tools' | 'memory' | 'tasks' | 'logs';
@@ -18,12 +18,14 @@ export function AgentControl({ agents, selectedAgentId, onSelectAgentId, api, on
   const [tab, setTab] = useState<AgentTab>('overview');
   const [detail, setDetail] = useState<{
     agent: AgentRecord;
+    availableTools: ToolCatalogItem[];
     tasks: MissionRecord[];
     logs: AuditLogRecord[];
     memories: MemoryEntry[];
   } | null>(null);
   const [modelDraft, setModelDraft] = useState('');
   const [instructionsDraft, setInstructionsDraft] = useState('');
+  const [toolsDraft, setToolsDraft] = useState<string[]>([]);
   const [assignPrompt, setAssignPrompt] = useState('');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ ok: boolean; msg: string } | null>(null);
@@ -36,6 +38,7 @@ export function AgentControl({ agents, selectedAgentId, onSelectAgentId, api, on
       setDetail(res);
       setModelDraft(res.agent.model);
       setInstructionsDraft(res.agent.instructions);
+      setToolsDraft(res.agent.tools || []);
     } catch (err) {
       setNotice({ ok: false, msg: err instanceof Error ? err.message : 'Error cargando agente' });
     }
@@ -72,6 +75,28 @@ export function AgentControl({ agents, selectedAgentId, onSelectAgentId, api, on
     } finally {
       setBusy(false);
     }
+  }
+
+  async function saveTools() {
+    if (toolsDraft.length === 0) {
+      setNotice({ ok: false, msg: 'Debes mantener al menos 1 herramienta permitida.' });
+      return;
+    }
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await api.updateAgent(activeId, { tools: toolsDraft });
+      setNotice({ ok: true, msg: `Herramientas actualizadas para ${res.agent.label} (${res.agent.tools.length} activas · v${res.agent.version}).` });
+      await Promise.all([loadDetail(activeId), onGlobalRefresh()]);
+    } catch (err) {
+      setNotice({ ok: false, msg: err instanceof Error ? err.message : 'Sin permisos para modificar herramientas' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function toggleTool(toolId: string) {
+    setToolsDraft((prev) => (prev.includes(toolId) ? prev.filter((t) => t !== toolId) : [...prev, toolId]));
   }
 
   async function assignMission(e: React.FormEvent) {
@@ -157,7 +182,7 @@ export function AgentControl({ agents, selectedAgentId, onSelectAgentId, api, on
       </aside>
 
       {/* Right Individual Agent Profile (6 tabs) */}
-      <section className="cmd-panel p-4 space-y-4">
+      <section className="cmd-panel p-4 space-y-4 min-w-0 overflow-hidden">
         {current && (
           <>
             <div className="flex items-start justify-between gap-3 flex-wrap pb-3.5 border-b border-white/[0.08]">
@@ -327,19 +352,51 @@ export function AgentControl({ agents, selectedAgentId, onSelectAgentId, api, on
             )}
 
             {tab === 'tools' && (
-              <div className="space-y-2.5">
-                <div className="text-[12px] text-[#929292]">
-                  Herramientas autorizadas para <strong className="text-[#F5F5F5]">{current.label}</strong> (sujetas al motor de políticas A0–A4):
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="text-[12px] text-[#929292]">
+                    Configura qué herramientas puede invocar <strong className="text-[#F5F5F5]">{current.label}</strong> (cada ejecución sigue sujeta a A0–A4):
+                  </div>
+                  <button type="button" disabled={busy || toolsDraft.length === 0} onClick={saveTools} className="cmd-btn cmd-btn-primary !py-1.5">
+                    <Save className="w-3.5 h-3.5" /> Guardar Tools ({toolsDraft.length})
+                  </button>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  {current.tools.map((tool) => (
-                    <div key={tool} className="cmd-elevated p-3 flex items-center justify-between gap-2">
-                      <span className="font-mono-tech text-[12px] text-[#F5F5F5]">{tool}</span>
-                      <span className="font-mono-tech text-[10px] px-2 py-0.5 rounded bg-[#111111] border border-white/10 text-[#929292]">
-                        POLICY GUARDED
-                      </span>
-                    </div>
-                  ))}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {(detail?.availableTools || []).map((tool) => {
+                    const checked = toolsDraft.includes(tool.id);
+                    return (
+                      <label
+                        key={tool.id}
+                        className={`cmd-elevated p-2.5 flex items-start justify-between gap-2.5 cursor-pointer min-w-0 ${
+                          checked ? '!border-[#E52332]/50 bg-[#1B1416]' : ''
+                        }`}
+                      >
+                        <div className="flex items-start gap-2.5 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleTool(tool.id)}
+                            className="mt-0.5 accent-[#E52332]"
+                          />
+                          <div className="min-w-0">
+                            <div className="font-mono-tech text-[11.5px] text-[#F5F5F5] truncate">{tool.id}</div>
+                            <div className="text-[11px] text-[#929292]">{tool.label}</div>
+                          </div>
+                        </div>
+                        <span
+                          className={`font-mono-tech text-[10px] font-bold px-1.5 py-0.5 rounded border shrink-0 ${
+                            tool.tier === 'A4'
+                              ? 'text-[#EF4444] border-[#EF4444]/35 bg-[#EF4444]/10'
+                              : tool.tier === 'A3'
+                                ? 'text-[#F0AE43] border-[#F0AE43]/35 bg-[#F0AE43]/10'
+                                : 'text-[#28C781] border-[#28C781]/30 bg-[#28C781]/10'
+                          }`}
+                        >
+                          {tool.tier}
+                        </span>
+                      </label>
+                    );
+                  })}
                 </div>
               </div>
             )}

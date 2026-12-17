@@ -1,20 +1,34 @@
-import React, { useState } from 'react';
-import { ArrowRight, Play, Plus, Power, Save, Trash2 } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { AlertTriangle, ArrowDown, ArrowRight, ArrowUp, CheckCircle2, Edit3, Play, Plus, Power, Save, Trash2 } from 'lucide-react';
 import type { WorkflowNode, WorkflowRecord, WorkflowRunRecord } from '../types/command';
 import type { createCommandApi } from '../services/api';
 
 const NODE_TYPES: WorkflowNode['type'][] = ['trigger', 'condition', 'agent', 'tool', 'approval', 'delay', 'webhook', 'output'];
+
+function validateNodesLocal(nodes: WorkflowNode[]) {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  if (nodes.length < 2) errors.push('El workflow requiere al menos 2 nodos.');
+  if (nodes[0]?.type !== 'trigger') errors.push('El primer nodo debe ser de tipo "trigger".');
+  if (nodes.length >= 2 && nodes[nodes.length - 1]?.type !== 'output') warnings.push('Recomendado finalizar con un nodo "output".');
+  if (nodes.some((n) => n.type === 'webhook' || n.type === 'tool') && !nodes.some((n) => n.type === 'approval')) {
+    warnings.push('Sin nodo "approval" (HITL A3) antes de webhook/tool.');
+  }
+  return { valid: errors.length === 0, errors, warnings };
+}
 
 export function AutomationStudio({
   workflows,
   runs,
   api,
   onRefresh,
+  onEditWorkflow,
 }: {
   workflows: WorkflowRecord[];
   runs: WorkflowRunRecord[];
   api: ReturnType<typeof createCommandApi>;
   onRefresh: () => Promise<void>;
+  onEditWorkflow: (wf: WorkflowRecord) => void;
 }) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
@@ -97,17 +111,20 @@ export function AutomationStudio({
               <span className="font-mono-tech text-[10.5px] text-[#929292]">
                 {wf.lastRunAt ? `Última ejecución: ${new Date(wf.lastRunAt).toLocaleTimeString()}` : 'Sin ejecuciones aún'}
               </span>
-              <div className="flex items-center gap-2">
-                <button type="button" disabled={busyId === wf.workflowId} onClick={() => toggleEnabled(wf)} className="cmd-btn !py-1 !text-[11.5px]">
-                  <Power className="w-3.5 h-3.5" /> {wf.enabled ? 'Desactivar' : 'Activar'}
+              <div className="flex items-center gap-1.5">
+                <button type="button" onClick={() => onEditWorkflow(wf)} className="cmd-btn !py-1 !text-[11px]">
+                  <Edit3 className="w-3 h-3" /> Editar
+                </button>
+                <button type="button" disabled={busyId === wf.workflowId} onClick={() => toggleEnabled(wf)} className="cmd-btn !py-1 !text-[11px]">
+                  <Power className="w-3 h-3" /> {wf.enabled ? 'Desactivar' : 'Activar'}
                 </button>
                 <button
                   type="button"
                   disabled={!wf.enabled || busyId === wf.workflowId}
                   onClick={() => runNow(wf)}
-                  className="cmd-btn cmd-btn-primary !py-1 !text-[11.5px]"
+                  className="cmd-btn cmd-btn-primary !py-1 !text-[11px]"
                 >
-                  <Play className="w-3.5 h-3.5" /> Ejecutar (Dry-Run)
+                  <Play className="w-3 h-3" /> Ejecutar
                 </button>
               </div>
             </div>
@@ -115,7 +132,6 @@ export function AutomationStudio({
         ))}
       </div>
 
-      {/* Execution History */}
       <section className="cmd-panel p-4">
         <h3 className="text-[13px] font-semibold uppercase tracking-[0.08em] mb-3">Historial de Ejecuciones (Preview DRY_RUN)</h3>
         {runs.length === 0 ? (
@@ -138,11 +154,15 @@ export function AutomationStudio({
 }
 
 export function WorkflowBuilder({
+  editingWorkflow,
+  onClearEditing,
   api,
-  onCreated,
+  onSaved,
 }: {
+  editingWorkflow: WorkflowRecord | null;
+  onClearEditing: () => void;
   api: ReturnType<typeof createCommandApi>;
-  onCreated: () => Promise<void>;
+  onSaved: () => Promise<void>;
 }) {
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
@@ -158,23 +178,56 @@ export function WorkflowBuilder({
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
+  useEffect(() => {
+    if (editingWorkflow) {
+      setName(editingWorkflow.name);
+      setDescription(editingWorkflow.description);
+      setTriggerType(editingWorkflow.triggerType);
+      setNodes(editingWorkflow.nodes);
+    }
+  }, [editingWorkflow]);
+
+  const validation = validateNodesLocal(nodes);
+
   function addNode() {
     if (!newNodeLabel.trim()) return;
     setNodes((prev) => [...prev, { id: `n_${Date.now()}`, type: newNodeType, label: newNodeLabel.trim() }]);
     setNewNodeLabel('');
   }
 
+  function moveNode(index: number, delta: -1 | 1) {
+    const target = index + delta;
+    if (target < 0 || target >= nodes.length) return;
+    setNodes((prev) => {
+      const next = [...prev];
+      const [item] = next.splice(index, 1);
+      next.splice(target, 0, item);
+      return next;
+    });
+  }
+
   async function saveWorkflow(e: React.FormEvent) {
     e.preventDefault();
-    if (name.trim().length < 3 || nodes.length === 0) return;
+    if (name.trim().length < 3 || !validation.valid) return;
     setSaving(true);
     setNotice(null);
     try {
-      const res = await api.createWorkflow({ name: name.trim(), description: description.trim(), triggerType, nodes });
-      setNotice({ ok: true, text: `Workflow "${res.workflow.name}" guardado en D1 (${res.workflow.workflowId}).` });
+      if (editingWorkflow) {
+        const res = await api.updateWorkflow(editingWorkflow.workflowId, {
+          name: name.trim(),
+          description: description.trim(),
+          triggerType,
+          nodes,
+        });
+        setNotice({ ok: true, text: `Workflow actualizado a v${res.workflow.version} (${res.workflow.workflowId}).` });
+        onClearEditing();
+      } else {
+        const res = await api.createWorkflow({ name: name.trim(), description: description.trim(), triggerType, nodes });
+        setNotice({ ok: true, text: `Workflow "${res.workflow.name}" guardado en D1 (${res.workflow.workflowId}).` });
+      }
       setName('');
       setDescription('');
-      await onCreated();
+      await onSaved();
     } catch (err) {
       setNotice({ ok: false, text: err instanceof Error ? err.message : 'Error guardando workflow' });
     } finally {
@@ -185,7 +238,17 @@ export function WorkflowBuilder({
   return (
     <div className="grid grid-cols-1 lg:grid-cols-[0.9fr_1.3fr] gap-4">
       <form onSubmit={saveWorkflow} className="cmd-panel p-4 space-y-3.5 h-fit">
-        <h2 className="text-[13px] font-semibold uppercase tracking-[0.08em]">Definición del Proceso</h2>
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-[13px] font-semibold uppercase tracking-[0.08em]">
+            {editingWorkflow ? `Editando v${editingWorkflow.version}` : 'Nuevo Proceso Visual'}
+          </h2>
+          {editingWorkflow && (
+            <button type="button" onClick={onClearEditing} className="cmd-btn !py-1 !text-[11px]">
+              Nuevo en blanco
+            </button>
+          )}
+        </div>
+
         <div>
           <label className="block text-[11px] font-mono-tech uppercase text-[#929292] mb-1">Nombre del Workflow</label>
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Ej. Auditoría nocturna de torneos y Workers" className="cmd-input w-full px-3 py-2 text-[12.5px]" />
@@ -205,8 +268,26 @@ export function WorkflowBuilder({
           </select>
         </div>
 
-        <button type="submit" disabled={saving || name.trim().length < 3} className="cmd-btn cmd-btn-primary w-full py-2">
-          <Save className="w-3.5 h-3.5" /> {saving ? 'Guardando...' : 'Guardar Workflow en D1'}
+        {/* Live Validation Banner */}
+        <div
+          className={`p-2.5 rounded border font-mono-tech text-[11px] space-y-1 ${
+            !validation.valid
+              ? 'border-[#EF4444]/40 bg-[#EF4444]/10 text-[#fca5a5]'
+              : validation.warnings.length > 0
+                ? 'border-[#F0AE43]/35 bg-[#F0AE43]/10 text-[#F0AE43]'
+                : 'border-[#28C781]/35 bg-[#28C781]/10 text-[#6ee7b7]'
+          }`}
+        >
+          <div className="flex items-center gap-1.5 font-semibold">
+            {validation.valid ? <CheckCircle2 className="w-3.5 h-3.5" /> : <AlertTriangle className="w-3.5 h-3.5" />}
+            {validation.valid ? 'Pipeline válido' : 'Errores de validación'}
+          </div>
+          {validation.errors.map((err) => <div key={err}>• {err}</div>)}
+          {validation.warnings.map((w) => <div key={w}>! {w}</div>)}
+        </div>
+
+        <button type="submit" disabled={saving || name.trim().length < 3 || !validation.valid} className="cmd-btn cmd-btn-primary w-full py-2">
+          <Save className="w-3.5 h-3.5" /> {saving ? 'Guardando...' : editingWorkflow ? `Guardar nueva versión (v${editingWorkflow.version + 1})` : 'Guardar Workflow en D1'}
         </button>
 
         {notice && (
@@ -218,7 +299,7 @@ export function WorkflowBuilder({
 
       <section className="cmd-panel p-4 space-y-4">
         <div className="flex items-center justify-between flex-wrap gap-2">
-          <h2 className="text-[13px] font-semibold uppercase tracking-[0.08em]">Editor Visual de Nodos (8 tipos)</h2>
+          <h2 className="text-[13px] font-semibold uppercase tracking-[0.08em]">Editor Visual de Nodos (8 tipos + reordenación)</h2>
           <span className="font-mono-tech text-[10.5px] text-[#929292]">{nodes.length} nodos en pipeline</span>
         </div>
 
@@ -246,20 +327,28 @@ export function WorkflowBuilder({
             <div key={node.id} className="flex items-center gap-3">
               <span className="font-mono-tech text-[10.5px] text-[#6E6E76] w-5">{String(i + 1).padStart(2, '0')}</span>
               <div className="flex-1 cmd-elevated p-3 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5">
-                  <span className="font-mono-tech text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-[#E52332]/15 text-[#E52332] border border-[#E52332]/30">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="font-mono-tech text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-[#E52332]/15 text-[#E52332] border border-[#E52332]/30 shrink-0">
                     {node.type}
                   </span>
-                  <span className="text-[12.5px] font-medium">{node.label}</span>
+                  <span className="text-[12.5px] font-medium truncate">{node.label}</span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setNodes((prev) => prev.filter((n) => n.id !== node.id))}
-                  className="text-[#929292] hover:text-[#EF4444] cursor-pointer"
-                  aria-label="Eliminar nodo"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button type="button" onClick={() => moveNode(i, -1)} disabled={i === 0} className="text-[#929292] hover:text-white disabled:opacity-30 cursor-pointer" aria-label="Subir nodo">
+                    <ArrowUp className="w-3.5 h-3.5" />
+                  </button>
+                  <button type="button" onClick={() => moveNode(i, 1)} disabled={i === nodes.length - 1} className="text-[#929292] hover:text-white disabled:opacity-30 cursor-pointer" aria-label="Bajar nodo">
+                    <ArrowDown className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNodes((prev) => prev.filter((n) => n.id !== node.id))}
+                    className="text-[#929292] hover:text-[#EF4444] cursor-pointer ml-1"
+                    aria-label="Eliminar nodo"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               </div>
             </div>
           ))}

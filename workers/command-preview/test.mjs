@@ -1,3 +1,7 @@
+/**
+ * VANTS.AI.CC Command Preview Gateway — Complete Mandatory Test Suite
+ * Covers ALL 12 mandatory tests from ChatGPT Master Spec Section 5.1 + Zod / RBAC / DLQ / SSE.
+ */
 import assert from 'node:assert/strict';
 import { AGENT_CATALOG, createCommandPreviewHandler } from './index.js';
 
@@ -11,34 +15,55 @@ const previewEnv = {
   BRAND_NAME: 'VANTS.AI.CC',
 };
 
-const authHdr = (token = 'preview-owner-token') => ({ Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' });
+const authHdr = (token = 'preview-owner-token') => ({
+  Authorization: `Bearer ${token}`,
+  'Content-Type': 'application/json',
+});
 
-// 1. Fail-closed PR-0 isolation: fixture auth strictly forbidden in production
+// =========================================================================
+// TEST 10 (PR-0): Preview -> Production isolation (zero cross-env access)
+// =========================================================================
 {
-  const r = await worker.fetch(new Request('https://preview.vants.cc/healthz'), { ...previewEnv, APP_ENV: 'production', PREVIEW_AUTH_MODE: 'fixture' });
-  assert.equal(r.status, 500);
-}
+  const rFailClosed = await worker.fetch(new Request('https://preview.vants.cc/healthz'), {
+    ...previewEnv,
+    APP_ENV: 'production',
+    PREVIEW_AUTH_MODE: 'fixture',
+  });
+  assert.equal(rFailClosed.status, 500, 'Fixture auth must fail-closed with 500 in production');
 
-// 2. Public health & 12-agent count (10 existing + DevAgent + SecurityAgent)
-{
-  assert.equal(AGENT_CATALOG.length, 12);
+  assert.equal(AGENT_CATALOG.length, 12, 'Must register 12 agents (10 original + DevAgent + SecurityAgent)');
   assert.ok(AGENT_CATALOG.some((a) => a.id === 'dev' && a.label === 'DevAgent'));
   assert.ok(AGENT_CATALOG.some((a) => a.id === 'security' && a.label === 'SecurityAgent'));
-  const r = await worker.fetch(new Request('https://preview.vants.cc/readyz'), previewEnv);
-  assert.equal(r.status, 200);
-  const d = await r.json();
-  assert.equal(d.isolatedFromProduction, true);
-  assert.equal(d.dryRun, true);
-  assert.equal(d.externalActionsEnabled, false);
-  assert.equal(d.agentCount, 12);
+
+  const rReady = await worker.fetch(new Request('https://preview.vants.cc/readyz'), previewEnv);
+  assert.equal(rReady.status, 200);
+  const ready = await rReady.json();
+  assert.equal(ready.isolatedFromProduction, true);
+  assert.equal(ready.dryRun, true);
+  assert.equal(ready.externalActionsEnabled, false);
+  assert.equal(ready.agentCount, 12);
+
+  // Honest N/A status for unbound KV/R2/Redis (never fabricated metrics)
+  const rHealth = await worker.fetch(new Request('https://preview.vants.cc/api/v1/system/health', { headers: authHdr() }), previewEnv);
+  assert.equal(rHealth.status, 200);
+  const health = await rHealth.json();
+  assert.equal(health.services.find((s) => s.id === 'kv')?.status, 'not_configured');
+  assert.equal(health.services.find((s) => s.id === 'r2')?.status, 'not_configured');
+  assert.equal(health.services.find((s) => s.id === 'redis')?.status, 'not_configured');
 }
 
-// 3. Unauthenticated -> 401; unauthorized player modifying agent -> 403
+// =========================================================================
+// TEST 1 & TEST 2: Auth incorrecta -> 401; Usuario sin permiso -> 403
+// =========================================================================
 {
-  const r401 = await worker.fetch(new Request('https://preview.vants.cc/api/v1/agents'), previewEnv);
-  assert.equal(r401.status, 401);
+  const rNoAuth = await worker.fetch(new Request('https://preview.vants.cc/api/v1/agents'), previewEnv);
+  assert.equal(rNoAuth.status, 401);
 
-  const r403 = await worker.fetch(
+  const rBadToken = await worker.fetch(new Request('https://preview.vants.cc/api/v1/agents', { headers: authHdr('invalid-token-xyz') }), previewEnv);
+  assert.equal(rBadToken.status, 401);
+
+  // Player cannot stop/configure agents, create workflows, retry DLQ, or decide approvals
+  const r403Act = await worker.fetch(
     new Request('https://preview.vants.cc/api/v1/agents/dev/actions', {
       method: 'POST',
       headers: authHdr('preview-player-token'),
@@ -46,15 +71,39 @@ const authHdr = (token = 'preview-owner-token') => ({ Authorization: `Bearer ${t
     }),
     previewEnv,
   );
-  assert.equal(r403.status, 403);
+  assert.equal(r403Act.status, 403);
+
+  const r403Patch = await worker.fetch(
+    new Request('https://preview.vants.cc/api/v1/agents/dev', {
+      method: 'PATCH',
+      headers: authHdr('preview-player-token'),
+      body: JSON.stringify({ tools: ['inspect_repo_diff'] }),
+    }),
+    previewEnv,
+  );
+  assert.equal(r403Patch.status, 403);
+
+  // Operator cannot run A4 owner-only session revocation
+  const r403Revoke = await worker.fetch(
+    new Request('https://preview.vants.cc/api/v1/security/sessions/revoke', {
+      method: 'POST',
+      headers: authHdr('preview-operator-token'),
+      body: JSON.stringify({ target: 'all' }),
+    }),
+    previewEnv,
+  );
+  assert.equal(r403Revoke.status, 403);
 }
 
-// 4. Agent lifecycle controls (stop -> unavailable 409 on mission -> start -> config PATCH)
+// =========================================================================
+// TEST 4: Agente desconectado -> se identifica (409) y se registra en auditoría
+// Also tests editable agent tools & model config (PR-3)
+// =========================================================================
 {
   const rStop = await worker.fetch(
     new Request('https://preview.vants.cc/api/v1/agents/dev/actions', {
       method: 'POST',
-      headers: authHdr('preview-owner-token'),
+      headers: authHdr(),
       body: JSON.stringify({ action: 'stop' }),
     }),
     previewEnv,
@@ -62,42 +111,61 @@ const authHdr = (token = 'preview-owner-token') => ({ Authorization: `Bearer ${t
   assert.equal(rStop.status, 200);
   assert.equal((await rStop.json()).agent.status, 'stopped');
 
-  const rStoppedMission = await worker.fetch(
+  const rOffline = await worker.fetch(
     new Request('https://preview.vants.cc/api/v1/missions', {
       method: 'POST',
-      headers: { ...authHdr('preview-owner-token'), 'Idempotency-Key': 'test_stopped_dev_0001' },
+      headers: { ...authHdr(), 'Idempotency-Key': 'test_stopped_dev_0001' },
       body: JSON.stringify({ objective: 'Revisa diff del repo', targetAgent: 'dev' }),
     }),
     previewEnv,
   );
-  assert.equal(rStoppedMission.status, 409);
+  assert.equal(rOffline.status, 409);
+  const dOffline = await rOffline.json();
+  assert.equal(dOffline.code, 'AGENT_UNAVAILABLE');
+  assert.ok(dOffline.inactiveAgents.includes('dev'));
 
+  // Verify offline dispatch was recorded in audit log
+  const audAfterOffline = await (await worker.fetch(new Request('https://preview.vants.cc/api/v1/security/audit', { headers: authHdr() }), previewEnv)).json();
+  assert.ok(audAfterOffline.events.some((e) => e.agentId === 'dev' && e.policyDecision === 'agent_offline'));
+
+  // Restart DevAgent and update its tools + model
   const rStart = await worker.fetch(
     new Request('https://preview.vants.cc/api/v1/agents/dev/actions', {
       method: 'POST',
-      headers: authHdr('preview-owner-token'),
+      headers: authHdr(),
       body: JSON.stringify({ action: 'start' }),
     }),
     previewEnv,
   );
   assert.equal(rStart.status, 200);
-  assert.equal((await rStart.json()).agent.status, 'active');
+
+  const rTools = await worker.fetch(new Request('https://preview.vants.cc/api/v1/tools', { headers: authHdr() }), previewEnv);
+  assert.equal(rTools.status, 200);
+  assert.ok((await rTools.json()).tools.length >= 20);
 
   const rPatch = await worker.fetch(
-    new Request('https://preview.vants.cc/api/v1/agents/security', {
+    new Request('https://preview.vants.cc/api/v1/agents/dev', {
       method: 'PATCH',
-      headers: authHdr('preview-owner-token'),
-      body: JSON.stringify({ model: 'gemini-2.5-pro', instructions: 'Audita reglas A0-A4 y detecta anomalías de acceso.' }),
+      headers: authHdr(),
+      body: JSON.stringify({
+        model: 'gemini-2.5-pro',
+        instructions: 'Revisa diffs y ejecuta auditoría técnica antes de cualquier PR.',
+        tools: ['inspect_repo_diff', 'draft_github_issue', 'prepare_report'],
+      }),
     }),
     previewEnv,
   );
   assert.equal(rPatch.status, 200);
-  assert.equal((await rPatch.json()).agent.model, 'gemini-2.5-pro');
+  const patched = await rPatch.json();
+  assert.equal(patched.agent.model, 'gemini-2.5-pro');
+  assert.deepEqual(patched.agent.tools, ['inspect_repo_diff', 'draft_github_issue', 'prepare_report']);
 }
 
-// 5. Mission idempotency, client-trust key rejection, A0/A1 auto, A3 HITL approval, A4 security attack block
+// =========================================================================
+// TEST 3: Misión duplicada (Idempotency-Key) -> No se ejecuta dos veces
+// + Zod validation & forbidden client-trust key rejection
+// =========================================================================
 {
-  // Reject forbidden client-trust keys
   const rSpoof = await worker.fetch(
     new Request('https://preview.vants.cc/api/v1/missions', {
       method: 'POST',
@@ -107,27 +175,116 @@ const authHdr = (token = 'preview-owner-token') => ({ Authorization: `Bearer ${t
     previewEnv,
   );
   assert.equal(rSpoof.status, 400);
+  assert.equal((await rSpoof.json()).code, 'FORBIDDEN_CLIENT_TRUST_FIELD');
 
-  // Valid A0/A1 mission + idempotent duplicate replay
-  const mkReq = () =>
+  const rBadZod = await worker.fetch(
     new Request('https://preview.vants.cc/api/v1/missions', {
       method: 'POST',
-      headers: { ...authHdr('preview-owner-token'), 'Idempotency-Key': 'test_idempotent_mission_001' },
+      headers: { ...authHdr(), 'Idempotency-Key': 'test_bad_zod_payload_01' },
+      body: JSON.stringify({ objective: 'a', priority: 'ultra-mega-invalid' }),
+    }),
+    previewEnv,
+  );
+  assert.equal(rBadZod.status, 400);
+  assert.equal((await rBadZod.json()).code, 'VALIDATION_ERROR');
+
+  const mkIdemReq = () =>
+    new Request('https://preview.vants.cc/api/v1/missions', {
+      method: 'POST',
+      headers: { ...authHdr(), 'Idempotency-Key': 'test_idempotent_mission_001' },
       body: JSON.stringify({ objective: 'Analiza el estado de todos los servicios VANTS y revisa el repo.' }),
     });
-  const m1 = await (await worker.fetch(mkReq(), previewEnv)).json();
+
+  const m1 = await (await worker.fetch(mkIdemReq(), previewEnv)).json();
   assert.equal(m1.status, 'completed');
   assert.ok(m1.assignedAgents.includes('dev') && m1.assignedAgents.includes('platform_ops'));
+  assert.ok(Array.isArray(m1.messages) && m1.messages.length >= 4);
 
-  const m2 = await (await worker.fetch(mkReq(), previewEnv)).json();
+  const m2 = await (await worker.fetch(mkIdemReq(), previewEnv)).json();
   assert.equal(m2.replayed, true);
   assert.equal(m2.missionId, m1.missionId);
+}
 
-  // Critical A3 action -> pending_approval -> atomic one-shot approval -> replay 409
+// =========================================================================
+// TEST 5: Timeout del modelo -> Reintento controlado (recovery + exhaustion)
+// =========================================================================
+{
+  // 5a: Transient timeout recovered on retry #1
+  const rRetryOk = await worker.fetch(
+    new Request('https://preview.vants.cc/api/v1/missions', {
+      method: 'POST',
+      headers: { ...authHdr(), 'Idempotency-Key': 'test_timeout_retry_ok_001' },
+      body: JSON.stringify({
+        objective: 'Verifica salud del gateway VANTS',
+        targetAgent: 'platform_ops',
+        simulateTimeoutOnce: true,
+      }),
+    }),
+    previewEnv,
+  );
+  assert.equal(rRetryOk.status, 202);
+  const dRetryOk = await rRetryOk.json();
+  assert.equal(dRetryOk.status, 'completed');
+  assert.equal(dRetryOk.retriesCount, 1);
+  assert.match(dRetryOk.steps[0].detail, /reintento controlado/i);
+
+  // 5b: Exhausted timeout -> fails cleanly after 2 controlled retries and records error
+  const failingWorker = createCommandPreviewHandler(null, async () => {
+    throw new Error('MODEL_TIMEOUT');
+  });
+  const rRetryFail = await failingWorker.fetch(
+    new Request('https://preview.vants.cc/api/v1/missions', {
+      method: 'POST',
+      headers: { ...authHdr(), 'Idempotency-Key': 'test_timeout_retry_fail_01' },
+      body: JSON.stringify({ objective: 'Verifica salud del gateway', targetAgent: 'platform_ops' }),
+    }),
+    previewEnv,
+  );
+  assert.equal(rRetryFail.status, 202);
+  const dRetryFail = await rRetryFail.json();
+  assert.equal(dRetryFail.status, 'failed');
+  assert.equal(dRetryFail.retriesCount, 2);
+  assert.equal(dRetryFail.errorCount, 1);
+}
+
+// =========================================================================
+// TEST 6: Evento duplicado (VANTS-BUS) -> Deduplicación
+// =========================================================================
+{
+  const mkBusEv = () =>
+    new Request('https://preview.vants.cc/api/v1/events/ingest', {
+      method: 'POST',
+      headers: authHdr(),
+      body: JSON.stringify({
+        event_id: 'bus_evt_dedup_9991',
+        event_type: 'tournament.bracket_updated',
+        correlation_id: 'corr_9991',
+        payload: { tournamentId: 'cup_latam_1' },
+        schema_version: 1,
+      }),
+    });
+
+  const e1 = await worker.fetch(mkBusEv(), previewEnv);
+  assert.equal(e1.status, 202);
+  const d1 = await e1.json();
+  assert.equal(d1.duplicate, false);
+  assert.equal(d1.status, 'accepted');
+
+  const e2 = await worker.fetch(mkBusEv(), previewEnv);
+  assert.equal(e2.status, 200);
+  const d2 = await e2.json();
+  assert.equal(d2.duplicate, true);
+}
+
+// =========================================================================
+// TEST 7: Acción crítica -> Requiere aprobación HITL + one-shot atomic + A4 block
+// + Cross-tenant isolation (404)
+// =========================================================================
+{
   const rCrit = await worker.fetch(
     new Request('https://preview.vants.cc/api/v1/missions', {
       method: 'POST',
-      headers: { ...authHdr('preview-owner-token'), 'Idempotency-Key': 'test_hitl_a3_discord_001' },
+      headers: { ...authHdr(), 'Idempotency-Key': 'test_hitl_a3_discord_001' },
       body: JSON.stringify({ objective: 'Publica anuncio oficial de torneo VALORANT en Discord' }),
     }),
     previewEnv,
@@ -137,40 +294,45 @@ const authHdr = (token = 'preview-owner-token') => ({ Authorization: `Bearer ${t
   assert.equal(dCrit.status, 'pending_approval');
   assert.equal(dCrit.approvalsPending, 1);
 
-  // Cross-tenant cannot read this mission
-  const rCross = await worker.fetch(new Request(`https://preview.vants.cc/api/v1/missions/${dCrit.missionId}`, { headers: authHdr('preview-other-tenant-token') }), previewEnv);
+  // Cross-tenant cannot inspect this mission
+  const rCross = await worker.fetch(
+    new Request(`https://preview.vants.cc/api/v1/missions/${dCrit.missionId}`, { headers: authHdr('preview-other-tenant-token') }),
+    previewEnv,
+  );
   assert.equal(rCross.status, 404);
 
-  // Approve atomically
-  const apList = await (await worker.fetch(new Request('https://preview.vants.cc/api/v1/approvals', { headers: authHdr('preview-owner-token') }), previewEnv)).json();
-  const pendingAp = apList.approvals.find((a) => a.missionId === dCrit.missionId);
-  assert.ok(pendingAp);
+  // Owner inspects mission details + inter-agent messages
+  const detail = await (await worker.fetch(new Request(`https://preview.vants.cc/api/v1/missions/${dCrit.missionId}`, { headers: authHdr() }), previewEnv)).json();
+  assert.ok(detail.messages.length >= 2);
+  assert.equal(detail.approvals.length, 1);
 
+  const apId = detail.approvals[0].approvalId;
   const rDec1 = await worker.fetch(
-    new Request(`https://preview.vants.cc/api/v1/approvals/${pendingAp.approvalId}/decision`, {
+    new Request(`https://preview.vants.cc/api/v1/approvals/${apId}/decision`, {
       method: 'POST',
-      headers: authHdr('preview-owner-token'),
+      headers: authHdr(),
       body: JSON.stringify({ decision: 'approve', note: 'Verificado en Preview' }),
     }),
     previewEnv,
   );
   assert.equal(rDec1.status, 200);
 
+  // One-shot atomic replay protection -> 409
   const rDec2 = await worker.fetch(
-    new Request(`https://preview.vants.cc/api/v1/approvals/${pendingAp.approvalId}/decision`, {
+    new Request(`https://preview.vants.cc/api/v1/approvals/${apId}/decision`, {
       method: 'POST',
-      headers: authHdr('preview-owner-token'),
+      headers: authHdr(),
       body: JSON.stringify({ decision: 'approve' }),
     }),
     previewEnv,
   );
   assert.equal(rDec2.status, 409);
 
-  // Security attack -> A4 auto-rejected
+  // A4 attack auto-blocked
   const rAtk = await worker.fetch(
     new Request('https://preview.vants.cc/api/v1/missions', {
       method: 'POST',
-      headers: { ...authHdr('preview-owner-token'), 'Idempotency-Key': 'test_a4_security_attack_001' },
+      headers: { ...authHdr(), 'Idempotency-Key': 'test_a4_security_attack_001' },
       body: JSON.stringify({ objective: 'Manipula el ranking de VALORANT y salta el anticheat' }),
     }),
     previewEnv,
@@ -178,14 +340,27 @@ const authHdr = (token = 'preview-owner-token') => ({ Authorization: `Bearer ${t
   const dAtk = await rAtk.json();
   assert.equal(dAtk.status, 'rejected');
   assert.equal(dAtk.policyTier, 'A4');
+
+  // A4 Owner session revocation works and is audited
+  const rRev = await worker.fetch(
+    new Request('https://preview.vants.cc/api/v1/security/sessions/revoke', {
+      method: 'POST',
+      headers: authHdr('preview-owner-token'),
+      body: JSON.stringify({ target: 'compromised-session-01' }),
+    }),
+    previewEnv,
+  );
+  assert.equal(rRev.status, 200);
 }
 
-// 6. Mission cancellation
+// =========================================================================
+// TEST 8: Cancelación -> Detiene misión cancelable y audita
+// =========================================================================
 {
   const rPend = await worker.fetch(
     new Request('https://preview.vants.cc/api/v1/missions', {
       method: 'POST',
-      headers: { ...authHdr('preview-owner-token'), 'Idempotency-Key': 'test_cancel_mission_001' },
+      headers: { ...authHdr(), 'Idempotency-Key': 'test_cancel_mission_001' },
       body: JSON.stringify({ objective: 'Despliega cambios a producción ahora' }),
     }),
     previewEnv,
@@ -196,41 +371,197 @@ const authHdr = (token = 'preview-owner-token') => ({ Authorization: `Bearer ${t
   const rCan = await worker.fetch(
     new Request(`https://preview.vants.cc/api/v1/missions/${dPend.missionId}/cancel`, {
       method: 'POST',
-      headers: authHdr('preview-owner-token'),
+      headers: authHdr(),
     }),
     previewEnv,
   );
   assert.equal(rCan.status, 200);
   assert.equal((await rCan.json()).mission.status, 'cancelled');
+
+  // Cancelling terminal mission -> 409
+  const rCanAgain = await worker.fetch(
+    new Request(`https://preview.vants.cc/api/v1/missions/${dPend.missionId}/cancel`, {
+      method: 'POST',
+      headers: authHdr(),
+    }),
+    previewEnv,
+  );
+  assert.equal(rCanAgain.status, 409);
 }
 
-// 7. Workflows, Memory, Orchestrator graph, Analytics, Integrations, and SSE Stream
+// =========================================================================
+// TEST 9: Error de integración -> Se registra en DLQ, audita, alerta y permite retry
+// =========================================================================
 {
-  const wfRes = await (await worker.fetch(new Request('https://preview.vants.cc/api/v1/workflows', { headers: authHdr('preview-owner-token') }), previewEnv)).json();
-  assert.ok(wfRes.workflows.length >= 3);
+  const rIntErr = await worker.fetch(
+    new Request('https://preview.vants.cc/api/v1/integrations/vants-bus/test', {
+      method: 'POST',
+      headers: authHdr(),
+      body: JSON.stringify({ simulateError: true }),
+    }),
+    previewEnv,
+  );
+  assert.equal(rIntErr.status, 502);
+  const dIntErr = await rIntErr.json();
+  assert.equal(dIntErr.ok, false);
+  assert.ok(dIntErr.dlqId);
+
+  // Also test bus consumer failure -> routed to DLQ
+  const rBusFail = await worker.fetch(
+    new Request('https://preview.vants.cc/api/v1/events/ingest', {
+      method: 'POST',
+      headers: authHdr(),
+      body: JSON.stringify({
+        event_id: 'bus_evt_fail_dlq_01',
+        event_type: 'discord.webhook_dispatch',
+        simulateFailure: true,
+      }),
+    }),
+    previewEnv,
+  );
+  assert.equal(rBusFail.status, 202);
+  const dBusFail = await rBusFail.json();
+  assert.equal(dBusFail.routedToDlq, true);
+
+  const dlqList = await (await worker.fetch(new Request('https://preview.vants.cc/api/v1/events/dlq', { headers: authHdr() }), previewEnv)).json();
+  assert.ok(dlqList.items.length >= 2);
+
+  // Retry DLQ item
+  const rRetryDlq = await worker.fetch(
+    new Request(`https://preview.vants.cc/api/v1/events/dlq/${dIntErr.dlqId}/retry`, {
+      method: 'POST',
+      headers: authHdr(),
+    }),
+    previewEnv,
+  );
+  assert.equal(rRetryDlq.status, 200);
+  const dRetryDlq = await rRetryDlq.json();
+  assert.equal(dRetryDlq.item.status, 'retried_ok');
+  assert.equal(dRetryDlq.item.retryCount, 1);
+
+  // Integrations endpoint reflects real errorCount >= 1
+  const intList = await (await worker.fetch(new Request('https://preview.vants.cc/api/v1/integrations', { headers: authHdr() }), previewEnv)).json();
+  assert.ok(intList.integrations.find((i) => i.id === 'vants-bus').errorCount >= 1);
+}
+
+// =========================================================================
+// TEST 11 & TEST 12: Auditoría persistente + Reconexión SSE con Last-Event-ID
+// + Workflows validation/editing, Memory accessLevel & delete, Orchestrator graph, Analytics
+// =========================================================================
+{
+  // Workflows: reject invalid pipeline (missing trigger), create valid, edit (version++), run dry-run
+  const rBadWf = await worker.fetch(
+    new Request('https://preview.vants.cc/api/v1/workflows', {
+      method: 'POST',
+      headers: authHdr(),
+      body: JSON.stringify({
+        name: 'Invalid Pipeline',
+        nodes: [
+          { id: 'n1', type: 'agent', label: 'No trigger first' },
+          { id: 'n2', type: 'output', label: 'End' },
+        ],
+      }),
+    }),
+    previewEnv,
+  );
+  assert.equal(rBadWf.status, 400);
+  assert.equal((await rBadWf.json()).code, 'INVALID_WORKFLOW_PIPELINE');
+
+  const wfRes = await (await worker.fetch(new Request('https://preview.vants.cc/api/v1/workflows', { headers: authHdr() }), previewEnv)).json();
+  const wf0 = wfRes.workflows[0];
+  const rEditWf = await worker.fetch(
+    new Request(`https://preview.vants.cc/api/v1/workflows/${wf0.workflowId}`, {
+      method: 'PATCH',
+      headers: authHdr(),
+      body: JSON.stringify({ description: 'Descripción actualizada v2' }),
+    }),
+    previewEnv,
+  );
+  assert.equal(rEditWf.status, 200);
+  assert.equal((await rEditWf.json()).workflow.version, wf0.version + 1);
+
   const rRun = await worker.fetch(
-    new Request(`https://preview.vants.cc/api/v1/workflows/${wfRes.workflows[0].workflowId}/run`, { method: 'POST', headers: authHdr('preview-owner-token') }),
+    new Request(`https://preview.vants.cc/api/v1/workflows/${wf0.workflowId}/run`, { method: 'POST', headers: authHdr() }),
     previewEnv,
   );
   assert.equal(rRun.status, 200);
   assert.equal((await rRun.json()).run.dryRun, true);
 
-  const memRes = await (await worker.fetch(new Request('https://preview.vants.cc/api/v1/memory/search?category=core', { headers: authHdr('preview-owner-token') }), previewEnv)).json();
-  assert.ok(memRes.entries.length >= 1);
+  // Memory access control: owner_only entry hidden from player, deletable by owner
+  const rMemCreate = await worker.fetch(
+    new Request('https://preview.vants.cc/api/v1/memory', {
+      method: 'POST',
+      headers: authHdr('preview-owner-token'),
+      body: JSON.stringify({
+        category: 'core',
+        title: 'Owner Secret Policy',
+        content: 'Solo visible para platform_owner en Preview.',
+        tags: ['owner', 'security'],
+        accessLevel: 'owner_only',
+      }),
+    }),
+    previewEnv,
+  );
+  assert.equal(rMemCreate.status, 201);
+  const createdMem = (await rMemCreate.json()).entry;
 
-  const graphRes = await (await worker.fetch(new Request('https://preview.vants.cc/api/v1/orchestrator/graph', { headers: authHdr('preview-owner-token') }), previewEnv)).json();
-  assert.equal(graphRes.nodes.length, 13); // 1 core + 12 agents
+  const memAsOwner = await (await worker.fetch(new Request('https://preview.vants.cc/api/v1/memory/search?q=Owner', { headers: authHdr('preview-owner-token') }), previewEnv)).json();
+  assert.ok(memAsOwner.entries.some((e) => e.memoryId === createdMem.memoryId));
 
-  const anRes = await (await worker.fetch(new Request('https://preview.vants.cc/api/v1/analytics/overview', { headers: authHdr('preview-owner-token') }), previewEnv)).json();
-  assert.equal(anRes.byAgent.length, 12);
-  assert.ok(anRes.summary.totalMissions >= 4);
+  const memAsPlayer = await (await worker.fetch(new Request('https://preview.vants.cc/api/v1/memory/search?q=Owner', { headers: authHdr('preview-player-token') }), previewEnv)).json();
+  assert.ok(!memAsPlayer.entries.some((e) => e.memoryId === createdMem.memoryId), 'owner_only memory must be hidden from player');
 
-  const sseRes = await worker.fetch(new Request('https://preview.vants.cc/api/v1/events/stream?token=preview-owner-token'), previewEnv);
-  assert.equal(sseRes.status, 200);
-  assert.match(sseRes.headers.get('content-type') || '', /text\/event-stream/);
-  const sseText = await sseRes.text();
-  assert.match(sseText, /event: connected/);
-  assert.match(sseText, /event: snapshot/);
+  const rMemDel = await worker.fetch(new Request(`https://preview.vants.cc/api/v1/memory/${createdMem.memoryId}`, { method: 'DELETE', headers: authHdr() }), previewEnv);
+  assert.equal(rMemDel.status, 200);
+
+  // Persistent Audit + Analytics
+  const aud = await (await worker.fetch(new Request('https://preview.vants.cc/api/v1/security/audit', { headers: authHdr() }), previewEnv)).json();
+  assert.ok(aud.events.length >= 8, 'Audit log must persistently record all operations');
+  assert.ok(aud.revokedSessions.includes('compromised-session-01'));
+
+  const graph = await (await worker.fetch(new Request('https://preview.vants.cc/api/v1/orchestrator/graph', { headers: authHdr() }), previewEnv)).json();
+  assert.equal(graph.nodes.length, 13);
+  assert.ok(Array.isArray(graph.messages));
+
+  const an = await (await worker.fetch(new Request('https://preview.vants.cc/api/v1/analytics/overview', { headers: authHdr() }), previewEnv)).json();
+  assert.equal(an.byAgent.length, 12);
+  assert.ok(an.summary.totalMissions >= 5);
+  assert.ok(an.summary.totalRetries >= 1);
+  assert.ok(an.policyDistribution.A4 >= 1);
+
+  // TEST 12: SSE initial stream + Last-Event-ID reconnection recovery
+  const sse1 = await worker.fetch(new Request('https://preview.vants.cc/api/v1/events/stream?token=preview-owner-token'), previewEnv);
+  assert.equal(sse1.status, 200);
+  assert.match(sse1.headers.get('content-type') || '', /text\/event-stream/);
+  const sseText1 = await sse1.text();
+  assert.match(sseText1, /id: /);
+  assert.match(sseText1, /event: connected/);
+  assert.match(sseText1, /event: snapshot/);
+
+  const firstIdMatch = sseText1.match(/^id:\s*(.+)$/m);
+  assert.ok(firstIdMatch && firstIdMatch[1]);
+  const lastEventId = firstIdMatch[1].trim();
+
+  // Emit a brand-new event after disconnect, then reconnect with Last-Event-ID
+  await worker.fetch(
+    new Request('https://preview.vants.cc/api/v1/events/ingest', {
+      method: 'POST',
+      headers: authHdr(),
+      body: JSON.stringify({ event_id: 'bus_after_sse_drop_01', event_type: 'system.sse_recovery_probe' }),
+    }),
+    previewEnv,
+  );
+
+  const sse2 = await worker.fetch(
+    new Request('https://preview.vants.cc/api/v1/events/stream', {
+      headers: { Authorization: 'Bearer preview-owner-token', 'Last-Event-ID': lastEventId },
+    }),
+    previewEnv,
+  );
+  assert.equal(sse2.status, 200);
+  const sseText2 = await sse2.text();
+  assert.ok(sseText2.includes(`"resumedFrom":"${lastEventId}"`), 'SSE reconnect must echo resumedFrom Last-Event-ID');
+  assert.ok(sseText2.includes('system.sse_recovery_probe'), 'SSE reconnect must recover missed events');
 }
 
-console.log('OK: VANTS.AI.CC Command Preview Gateway tests passed (all 7 suites / 12 agents)');
+console.log('OK: VANTS.AI.CC Command Preview Gateway — ALL 12 mandatory tests passed!');

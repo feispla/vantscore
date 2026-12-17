@@ -27,6 +27,12 @@ export interface PreviewActor {
   brand: string;
 }
 
+export interface ToolCatalogItem {
+  id: string;
+  tier: string;
+  label: string;
+}
+
 export interface AgentRecord {
   id: string;
   codename: string;
@@ -56,9 +62,21 @@ export interface MissionStep {
   agentLabel: string;
   tool: string;
   label: string;
+  dependsOn?: string[];
   policyTier: string;
-  status: 'completed' | 'pending_approval' | 'blocked' | 'rejected';
+  status: 'completed' | 'pending_approval' | 'blocked' | 'rejected' | 'failed';
+  retries?: number;
   detail: string;
+}
+
+export interface AgentMessageRecord {
+  messageId: string;
+  missionId: string;
+  fromAgent: string;
+  toAgent: string;
+  kind: 'dispatch' | 'result' | 'approval_request' | 'alert';
+  summary: string;
+  createdAt: string;
 }
 
 export interface MissionRecord {
@@ -78,6 +96,9 @@ export interface MissionRecord {
   totalTokens: number;
   totalCostUsd: number;
   durationMs: number;
+  retriesCount?: number;
+  errorCount?: number;
+  confidenceScore?: number;
   policyTier: string;
   policyVerdict: string;
   traceId: string;
@@ -126,7 +147,7 @@ export interface SystemHealthResponse {
   dryRun: boolean;
   externalActionsEnabled: boolean;
   storeMode: string;
-  services: { id: string; name: string; status: string; latencyMs: number; detail: string }[];
+  services: { id: string; name: string; status: string; latencyMs: number | null; detail: string }[];
   counts: {
     totalAgents: number;
     activeAgents: number;
@@ -135,6 +156,7 @@ export interface SystemHealthResponse {
     pendingApprovals: number;
     auditLogs: number;
     recentEvents: number;
+    dlqFailed?: number;
   };
   timestamp: string;
 }
@@ -142,6 +164,7 @@ export interface SystemHealthResponse {
 export interface OrchestratorGraphResponse {
   coreStatus: string;
   latestMission: MissionRecord | null;
+  messages?: AgentMessageRecord[];
   nodes: {
     id: string;
     label: string;
@@ -200,7 +223,7 @@ export interface MemoryEntry {
   content: string;
   tags: string[];
   source: string;
-  accessLevel: string;
+  accessLevel: 'internal' | 'owner_only' | 'agent_private';
   updatedAt: string;
 }
 
@@ -215,12 +238,28 @@ export interface IntegrationRecord {
   permissions: string[];
   lastEventAt: string | null;
   errorCount: number;
+  lastError?: string | null;
+}
+
+export interface DlqEventRecord {
+  dlqId: string;
+  tenantId: string;
+  eventId: string;
+  eventType: string;
+  source: string;
+  errorReason: string;
+  retryCount: number;
+  status: string;
+  payload: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface SecurityAuditResponse {
   policies: { level: string; name: string; policy: string; tools: string[] }[];
   actor: PreviewActor;
   blockedCount: number;
+  revokedSessions?: string[];
   pendingApprovals: ApprovalRecord[];
   approvals: ApprovalRecord[];
   events: AuditLogRecord[];
@@ -233,14 +272,19 @@ export interface AnalyticsOverviewResponse {
     rejected: number;
     pending: number;
     cancelled: number;
+    failed?: number;
     successRate: number | null;
     avgDurationMs: number | null;
     totalTokens: number;
     totalCostUsd: number;
+    totalRetries?: number;
+    totalErrors?: number;
+    dlqFailed?: number;
     workflowRuns: number;
     blockedActions: number;
     approvalsPending: number;
   };
+  policyDistribution?: Record<string, number>;
   byAgent: {
     agentId: string;
     label: string;
@@ -248,7 +292,9 @@ export interface AnalyticsOverviewResponse {
     missions: number;
     completed: number;
     blocked: number;
+    errors?: number;
     tokens: number;
+    costUsd?: number;
   }[];
 }
 
