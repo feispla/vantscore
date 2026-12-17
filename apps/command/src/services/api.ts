@@ -16,9 +16,9 @@ import type {
 } from '../types/command';
 
 export const PREVIEW_TOKENS = [
-  { id: 'preview-owner-token', label: 'Owner (platform_owner · A0–A4)', role: 'platform_owner' },
-  { id: 'preview-operator-token', label: 'Operator (org_owner · A0–A3)', role: 'org_owner' },
-  { id: 'preview-player-token', label: 'Player (read-only · A0–A1)', role: 'player' },
+  { id: 'preview-owner-token', label: 'Owner · A0–A4', role: 'platform_owner' },
+  { id: 'preview-operator-token', label: 'Operator · A0–A3', role: 'org_owner' },
+  { id: 'preview-player-token', label: 'Player · A0–A1', role: 'player' },
 ] as const;
 
 export class ApiError extends Error {

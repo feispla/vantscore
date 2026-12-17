@@ -107,11 +107,13 @@ export function CommandCenter({ health, agents, missions, onSelectAgent, onNavig
 
         <div className="cmd-panel p-4">
           <div className="text-[11px] font-mono-tech uppercase tracking-[0.09em] text-[#929292]">System Health</div>
-          <div className="mt-1.5 flex items-baseline justify-between">
+          <div className="mt-1.5 flex items-baseline justify-between gap-2 flex-wrap">
             <span className="text-2xl font-bold font-mono-tech text-[#28C781]">
               {health?.status === 'online' ? 'ONLINE' : '—'}
             </span>
-            <span className="text-[11px] font-mono-tech text-[#929292]">{health?.storeMode || 'd1-preview'}</span>
+            <span className="text-[11px] font-mono-tech text-[#929292] truncate" title={health?.storeMode || 'd1-preview-isolated'}>
+              {health?.storeMode === 'd1-preview-isolated' ? 'D1 PREVIEW' : health?.storeMode || 'D1 PREVIEW'}
+            </span>
           </div>
         </div>
       </div>

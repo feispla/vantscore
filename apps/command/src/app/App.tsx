@@ -79,15 +79,21 @@ export function App() {
 
   // Real SSE live subscription (/api/v1/events/stream)
   useEffect(() => {
+    let lastConnectedAt = 0;
     const es = new EventSource(`/api/v1/events/stream?token=${encodeURIComponent(token)}`);
-    es.addEventListener('connected', () => setSseConnected(true));
+    es.addEventListener('connected', () => {
+      lastConnectedAt = Date.now();
+      setSseConnected(true);
+    });
     es.addEventListener('snapshot', (ev) => {
       try {
         const parsed = JSON.parse((ev as MessageEvent).data);
         if (Array.isArray(parsed?.events)) setLiveEvents(parsed.events);
       } catch {}
     });
-    es.onerror = () => setSseConnected(false);
+    es.onerror = () => {
+      if (Date.now() - lastConnectedAt > 12000) setSseConnected(false);
+    };
     return () => {
       es.close();
       setSseConnected(false);
