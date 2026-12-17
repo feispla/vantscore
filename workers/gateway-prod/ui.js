@@ -129,9 +129,20 @@ export function renderProductionConsoleHtml() {
   .btn:disabled { opacity: 0.5; cursor: not-allowed; }
   .btn.primary { background: var(--red); border-color: var(--red); color: #fff; }
   .btn.primary:hover:not(:disabled) { background: var(--red-hover); }
+  .btn.github { background: #1f2328; border-color: rgba(255,255,255,0.22); color: #fff; }
+  .btn.github:hover:not(:disabled) { background: #2b3137; border-color: rgba(255,255,255,0.4); }
   .btn.ok { background: rgba(34,197,94,0.14); border-color: rgba(34,197,94,0.45); color: #86efac; }
   .btn.danger { background: rgba(227,6,19,0.14); border-color: rgba(227,6,19,0.45); color: #fca5a5; }
   .btn.sm { padding: 6px 10px; font-size: 11.5px; height: auto; }
+  .mcp-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 12px 16px;
+    font-size: 12.5px;
+  }
+  .mcp-bar code {
+    font-family: var(--mono); font-size: 12px; color: #93c5fd;
+    background: #0c0d11; border: 1px solid var(--border); border-radius: 7px; padding: 4px 8px;
+  }
   .presets { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
 
   .toast {
@@ -177,6 +188,7 @@ export function renderProductionConsoleHtml() {
       <span class="pill blue">AUTO-JUDGE = ON</span>
       <span class="pill red" id="pill-env">PRODUCCION REAL</span>
       <span class="pill" id="pill-user">Verificando sesion...</span>
+      <button class="btn sm" id="btn-logout" type="button" style="display:none">Cerrar sesion</button>
       <button class="btn sm" id="btn-refresh" type="button">Actualizar</button>
     </div>
   </header>
@@ -184,13 +196,26 @@ export function renderProductionConsoleHtml() {
   <main class="wrap">
     <section class="auth-banner" id="auth-banner">
       <div>
-        <strong>Inicia sesion con tu cuenta VANTS para ejecutar agentes en produccion</strong>
-        <span>El Gateway de produccion usa autenticacion criptografica RS256 real. Solo cuentas verificadas pueden lanzar misiones y el Juez Automatico valida permisos por rol.</span>
+        <strong>Inicia sesion con GitHub (Vants OAuth) o tu cuenta VANTS para ejecutar agentes en produccion</strong>
+        <span id="auth-banner-msg">El Gateway de produccion acepta sesiones GitHub OAuth 2.0 (Vants OAuth) y JWT RS256 de VANTS. El Juez Automatico valida permisos por rol en cada mision.</span>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <a class="btn github sm" id="btn-github-login" href="/auth/github/start">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+          Iniciar sesion con GitHub
+        </a>
         <a class="btn primary sm" href="https://vants.cc/entrar?next=/ai/">Iniciar sesion en VANTS</a>
         <a class="btn sm" href="https://preview.vants.cc/gateway/">Abrir Laboratorio Preview</a>
       </div>
+    </section>
+
+    <section class="mcp-bar">
+      <div>
+        <strong>GitHub Copilot / MCP Endpoint</strong>
+        <span class="muted" style="margin-left:8px">Conecta clientes MCP compatibles con OAuth Bearer (Vants OAuth):</span>
+        <code id="mcp-url">https://gateway.vants.cc/mcp</code>
+      </div>
+      <button class="btn sm" id="btn-copy-mcp" type="button">Copiar URL MCP</button>
     </section>
 
     <section class="kpis">
@@ -297,6 +322,8 @@ export function renderProductionConsoleHtml() {
   const GW_BASE = location.pathname.startsWith('/ai') ? '/ai/gw' : '/gw';
   let selectedAgent = '';
   let accessToken = '';
+  let hasCookieSession = false;
+  let authProvider = null;
   let currentUser = null;
 
   const $ = (id) => document.getElementById(id);
@@ -329,6 +356,21 @@ export function renderProductionConsoleHtml() {
   }
 
   async function refreshSessionToken() {
+    hasCookieSession = false;
+    authProvider = null;
+    try {
+      const s = await fetch('/auth/session', { method: 'GET', credentials: 'same-origin', headers: { Accept: 'application/json' } });
+      if (s.ok) {
+        const sd = await s.json().catch(() => null);
+        if (sd && sd.authenticated && sd.user) {
+          hasCookieSession = true;
+          authProvider = sd.provider || 'github';
+          currentUser = sd.user;
+          return 'cookie';
+        }
+      }
+    } catch {}
+
     if (location.hostname !== 'vants.cc' && location.hostname !== 'www.vants.cc' && location.hostname !== 'app.vants.cc') {
       return null;
     }
@@ -338,6 +380,7 @@ export function renderProductionConsoleHtml() {
       const d = await r.json().catch(() => null);
       if (d && d.access_token) {
         accessToken = d.access_token;
+        authProvider = 'vants';
         currentUser = d.user || null;
         return accessToken;
       }
@@ -349,7 +392,7 @@ export function renderProductionConsoleHtml() {
     const headers = Object.assign({ Accept: 'application/json' }, init.headers || {});
     if (accessToken) headers.Authorization = 'Bearer ' + accessToken;
     if (init.body !== undefined) headers['Content-Type'] = 'application/json';
-    const res = await fetch(GW_BASE + path, Object.assign({}, init, { headers }));
+    const res = await fetch(GW_BASE + path, Object.assign({ credentials: 'same-origin' }, init, { headers }));
     const data = await res.json().catch(() => ({}));
     return { ok: res.ok, status: res.status, data };
   }
@@ -375,11 +418,20 @@ export function renderProductionConsoleHtml() {
       pill.className = 'pill red';
     }
 
-    if (!accessToken) await refreshSessionToken();
+    const params = new URLSearchParams(location.search);
+    const authErr = params.get('auth_error');
+    if (authErr) {
+      $('auth-banner-msg').textContent = 'No se pudo completar el inicio de sesion con GitHub (' + authErr + '). Intentalo de nuevo.';
+      history.replaceState({}, '', location.pathname);
+    }
 
-    if (!accessToken) {
+    if (!accessToken && !hasCookieSession) await refreshSessionToken();
+
+    if (!accessToken && !hasCookieSession) {
       $('auth-banner').classList.add('show');
+      $('btn-logout').style.display = 'none';
       $('pill-user').textContent = 'Sin sesion';
+      $('pill-user').className = 'pill';
       $('btn-send').disabled = true;
       $('kpi-missions').textContent = '—';
       $('kpi-approved').textContent = '—';
@@ -390,15 +442,20 @@ export function renderProductionConsoleHtml() {
     const who = await gwApi('/api/v1/whoami');
     if (!who.ok) {
       accessToken = '';
+      hasCookieSession = false;
       $('auth-banner').classList.add('show');
+      $('btn-logout').style.display = 'none';
       $('pill-user').textContent = 'Sesion expirada';
+      $('pill-user').className = 'pill';
       $('btn-send').disabled = true;
       return;
     }
 
     $('auth-banner').classList.remove('show');
+    $('btn-logout').style.display = authProvider === 'github' ? 'inline-flex' : 'none';
     $('btn-send').disabled = false;
-    const labelUser = (who.data.name || who.data.email || (currentUser && currentUser.name) || 'Cuenta VANTS') + ' · ' + String(who.data.role || 'player').toUpperCase();
+    const handle = (currentUser && currentUser.login ? '@' + currentUser.login : null) || who.data.name || who.data.email || (currentUser && currentUser.name) || 'Cuenta VANTS';
+    const labelUser = handle + ' · ' + String(who.data.role || 'player').toUpperCase();
     $('pill-user').textContent = labelUser;
     $('pill-user').className = who.data.role === 'platform_owner' ? 'pill green' : 'pill blue';
 
@@ -458,9 +515,9 @@ export function renderProductionConsoleHtml() {
   $('btn-send').addEventListener('click', async () => {
     const prompt = $('mission-prompt').value.trim();
     if (prompt.length < 2) { showToast('Escribe una orden antes de ejecutar.', false); return; }
-    if (!accessToken) {
+    if (!accessToken && !hasCookieSession) {
       await refreshSessionToken();
-      if (!accessToken) { showToast('Inicia sesion en vants.cc para ejecutar ordenes en produccion.', false); return; }
+      if (!accessToken && !hasCookieSession) { showToast('Inicia sesion con GitHub o tu cuenta VANTS para ejecutar ordenes en produccion.', false); return; }
     }
     $('btn-send').disabled = true;
     try {
@@ -475,7 +532,7 @@ export function renderProductionConsoleHtml() {
       });
       if (res.status === 401) {
         await refreshSessionToken();
-        if (accessToken) {
+        if (accessToken || hasCookieSession) {
           res = await gwApi('/api/v1/missions', {
             method: 'POST',
             headers: { 'Idempotency-Key': idem },
@@ -489,6 +546,24 @@ export function renderProductionConsoleHtml() {
     } finally {
       $('btn-send').disabled = false;
     }
+  });
+
+  $('btn-logout').addEventListener('click', async () => {
+    await fetch('/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => null);
+    accessToken = '';
+    hasCookieSession = false;
+    authProvider = null;
+    currentUser = null;
+    await loadAll();
+  });
+
+  $('btn-copy-mcp').addEventListener('click', async () => {
+    const u = $('mcp-url').textContent;
+    try {
+      await navigator.clipboard.writeText(u);
+      $('btn-copy-mcp').textContent = 'Copiado!';
+      setTimeout(() => { $('btn-copy-mcp').textContent = 'Copiar URL MCP'; }, 1800);
+    } catch {}
   });
 
   $('btn-refresh').addEventListener('click', loadAll);

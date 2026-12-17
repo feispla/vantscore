@@ -13,7 +13,12 @@
       "service": "vants-ai-gateway"
     }
   ],
+  "vars": {
+    "GITHUB_OAUTH_CLIENT_ID": "Ov23liOGxGVWndbx28sa",
+    "GITHUB_OAUTH_REDIRECT_URI": "https://ai.vants.cc/auth/github/callback"
+  },
   "observability": {
-    "enabled": true
+    "enabled": true,
+    "logs": { "enabled": true, "head_sampling_rate": 1, "persist": true, "invocation_logs": true }
   }
 }

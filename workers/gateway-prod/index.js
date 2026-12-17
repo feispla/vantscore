@@ -16,6 +16,8 @@
  *     y dispara los agentes Growth/Tournament/Creator/Support/PlatformOps automáticamente.
  */
 
+import { verifyHmacToken } from './github-auth.js';
+
 const AGENTS = [
   { id: 'scout', label: 'ScoutAgent', status: 'available', capabilities: ['scouting', 'telemetry', 'profiles'] },
   { id: 'tactics', label: 'TacticsAgent', status: 'available', capabilities: ['maps', 'strategy', 'matchups'] },
@@ -30,7 +32,7 @@ const AGENTS = [
 ];
 
 const ALLOWED_AGENT_IDS = new Set(AGENTS.map((a) => a.id));
-const ALLOWED_SOURCE_APPS = new Set(['web', 'desktop', 'android', 'discord', 'internal']);
+const ALLOWED_SOURCE_APPS = new Set(['web', 'desktop', 'android', 'discord', 'internal', 'mcp']);
 const FORBIDDEN_CLIENT_KEYS = new Set(['userRole', 'tenantId', 'organizationId', 'permissions', 'role', 'actorSub']);
 const ALLOWED_MISSION_KEYS = new Set(['prompt', 'sourceApp', 'targetAgent', 'game', 'language', 'context']);
 
@@ -789,7 +791,102 @@ function jsonResp(body, status, traceId) {
   });
 }
 
-async function authenticateProduction(req, env, fetchImpl, jwksCache) {
+function resolveGitHubActorRole(login, email, emailVerified, env) {
+  const ownerLogins = new Set(
+    String(env.OWNER_GITHUB_LOGINS || '')
+      .split(',')
+      .map((x) => x.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  const ownerEmails = new Set(
+    String(env.OWNER_EMAILS || '')
+      .split(',')
+      .map((x) => x.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  const normLogin = String(login || '').trim().toLowerCase();
+  const normEmail = String(email || '').trim().toLowerCase();
+  if ((normLogin && ownerLogins.has(normLogin)) || (normEmail && emailVerified && ownerEmails.has(normEmail))) {
+    return 'platform_owner';
+  }
+  return 'player';
+}
+
+async function verifyVantsGitHubSessionToken(token, env) {
+  const secret = String(env.GITHUB_SESSION_SECRET || '').trim();
+  if (!secret || !String(token || '').startsWith('vgh1.')) return null;
+  const payload = await verifyHmacToken(token, 'vgh1', secret);
+  if (!payload || payload.provider !== 'github' || !payload.sub || !payload.login) return null;
+  const role = resolveGitHubActorRole(payload.login, payload.email, payload.email_verified === true, env);
+  const safeLogin = String(payload.login).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48) || 'user';
+  return {
+    subject: String(payload.sub),
+    login: String(payload.login),
+    email: typeof payload.email === 'string' ? payload.email : undefined,
+    name: typeof payload.name === 'string' ? payload.name.slice(0, 80) : String(payload.login).slice(0, 80),
+    tenantId: role === 'platform_owner' ? 'vants_org_main' : `github_${safeLogin}`,
+    role,
+    permissions: defaultPermsForRole(role),
+    authType: 'github_session',
+  };
+}
+
+const GH_TOKEN_CACHE_TTL_MS = 60 * 1000;
+const GH_TOKEN_CACHE_MAX = 256;
+
+async function verifyGitHubOAuthBearerToken(bearer, env, fetchImpl, ghTokenCache) {
+  const tok = String(bearer || '').trim();
+  if (tok.length < 20 || tok.length > 256 || tok.includes(' ') || tok.startsWith('vgh1.') || tok.split('.').length === 3) {
+    return null;
+  }
+  const cacheKey = await sha256Hex(tok);
+  const now = Date.now();
+  if (ghTokenCache) {
+    const cached = ghTokenCache.get(cacheKey);
+    if (cached && now - cached.at < GH_TOKEN_CACHE_TTL_MS) {
+      return cached.actor;
+    }
+  }
+
+  const res = await fetchImpl('https://api.github.com/user', {
+    headers: {
+      authorization: `Bearer ${tok}`,
+      accept: 'application/vnd.github+json',
+      'user-agent': 'vants-ai-gateway-mcp',
+      'x-github-api-version': '2022-11-28',
+    },
+  }).catch(() => null);
+  if (!res || !res.ok) return null;
+
+  const ghUser = await res.json().catch(() => null);
+  if (!ghUser || !ghUser.id || !ghUser.login) return null;
+
+  const email = typeof ghUser.email === 'string' ? ghUser.email.trim().toLowerCase() : '';
+  const role = resolveGitHubActorRole(ghUser.login, email, false, env);
+  const safeLogin = String(ghUser.login).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48) || 'user';
+  const actor = {
+    subject: `github:${ghUser.id}`,
+    login: String(ghUser.login),
+    email: email || undefined,
+    name: String(ghUser.name || ghUser.login).slice(0, 80),
+    tenantId: role === 'platform_owner' ? 'vants_org_main' : `github_${safeLogin}`,
+    role,
+    permissions: defaultPermsForRole(role),
+    authType: 'github_oauth',
+  };
+
+  if (ghTokenCache) {
+    if (ghTokenCache.size >= GH_TOKEN_CACHE_MAX) {
+      const firstKey = ghTokenCache.keys().next().value;
+      if (firstKey) ghTokenCache.delete(firstKey);
+    }
+    ghTokenCache.set(cacheKey, { at: now, actor });
+  }
+  return actor;
+}
+
+async function authenticateProduction(req, env, fetchImpl, jwksCache, opts = {}) {
+  const { allowGitHubOAuth = false, ghTokenCache = null } = opts;
   const serviceSecret = String(env.GATEWAY_SERVICE_TOKEN || '').trim();
   const svcHeader = (req.headers.get('x-vants-service-token') || '').trim();
   const auth = req.headers.get('authorization') || '';
@@ -816,21 +913,359 @@ async function authenticateProduction(req, env, fetchImpl, jwksCache) {
 
   if (!bearer) return { error: 'UNAUTHORIZED', status: 401 };
 
-  const jwksFetch = env.VANTS_WEB && typeof env.VANTS_WEB.fetch === 'function'
-    ? (u, i) => env.VANTS_WEB.fetch(new Request(u, i))
-    : fetchImpl;
+  if (bearer.startsWith('vgh1.')) {
+    const ghSessActor = await verifyVantsGitHubSessionToken(bearer, env);
+    if (!ghSessActor) return { error: 'INVALID_TOKEN', status: 401 };
+    return { actor: ghSessActor };
+  }
 
-  const actor = await verifyRs256Jwt(bearer, {
-    issuer: String(env.VANTS_AUTH_ISSUER || 'https://vants.cc').trim(),
-    audience: String(env.VANTS_AUTH_AUDIENCE || 'https://api.vants.app').trim(),
-    jwksUrl: String(env.VANTS_AUTH_JWKS_URL || 'https://vants.cc/.well-known/jwks.json').trim(),
-    ownerEmails: String(env.OWNER_EMAILS || '').trim(),
-    fetchImpl: jwksFetch,
-    jwksCache,
+  if (bearer.split('.').length === 3) {
+    const jwksFetch = env.VANTS_WEB && typeof env.VANTS_WEB.fetch === 'function'
+      ? (u, i) => env.VANTS_WEB.fetch(new Request(u, i))
+      : fetchImpl;
+
+    const actor = await verifyRs256Jwt(bearer, {
+      issuer: String(env.VANTS_AUTH_ISSUER || 'https://vants.cc').trim(),
+      audience: String(env.VANTS_AUTH_AUDIENCE || 'https://api.vants.app').trim(),
+      jwksUrl: String(env.VANTS_AUTH_JWKS_URL || 'https://vants.cc/.well-known/jwks.json').trim(),
+      ownerEmails: String(env.OWNER_EMAILS || '').trim(),
+      fetchImpl: jwksFetch,
+      jwksCache,
+    });
+
+    if (!actor) return { error: 'INVALID_TOKEN', status: 401 };
+    return { actor };
+  }
+
+  if (allowGitHubOAuth) {
+    const ghActor = await verifyGitHubOAuthBearerToken(bearer, env, fetchImpl, ghTokenCache);
+    if (ghActor) return { actor: ghActor };
+  }
+
+  return { error: 'INVALID_TOKEN', status: 401 };
+}
+
+// ── MCP Streamable HTTP Server (https://gateway.vants.cc/mcp) ────────────────
+const MCP_SUPPORTED_VERSIONS = new Set(['2025-06-18', '2025-03-26', '2024-11-05']);
+const MCP_DEFAULT_VERSION = '2025-03-26';
+
+const MCP_TOOLS = [
+  {
+    name: 'vants_whoami',
+    description: 'Return the authenticated GitHub/VANTS identity, resolved role, tenant scope, and permitted policy capabilities.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'vants_list_agents',
+    description: 'List all 10 specialized VANTS AI agents (ScoutAgent, TacticsAgent, SponsorAgent, CommunityAgent, PlatformOpsAgent, IntelAgent, GrowthAgent, TournamentAgent, CreatorAgent, SupportAgent) and their capabilities.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'vants_platform_status',
+    description: 'Query live official VANTS platform data (active games, upcoming tournaments, season, community events, news) and VANTS AI Gateway operational health metrics.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'vants_run_mission',
+    description: 'Execute a policy-checked operational mission through the VANTS AI Gateway (Gemini planner + Auto-Judge A0-A4 security engine + D1 audit trail).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: 'Operational prompt or task for the VANTS AI agents (2-4000 chars).' },
+        targetAgent: { type: 'string', enum: [...ALLOWED_AGENT_IDS], description: 'Optional specific VANTS agent to route the mission to.' },
+        game: { type: 'string', description: 'Optional game slug (e.g. valorant, cs2, fortnite, lol, fc27, freefire).' },
+        language: { type: 'string', enum: ['en', 'es'], description: 'Preferred response language (defaults to en).' },
+        idempotencyKey: { type: 'string', description: 'Optional idempotency key (16-128 chars) to safely deduplicate retries.' },
+      },
+      required: ['prompt'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'vants_list_missions',
+    description: 'List recent VANTS AI missions and Auto-Judge policy verdicts scoped to the authenticated account/tenant.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum number of recent missions to return (default 10).' },
+      },
+      additionalProperties: false,
+    },
+  },
+];
+
+function mcpCorsHeaders(extra = {}) {
+  return {
+    'access-control-allow-origin': '*',
+    'access-control-allow-methods': 'POST, GET, DELETE, OPTIONS',
+    'access-control-allow-headers': 'Authorization, Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version',
+    'access-control-expose-headers': 'Mcp-Session-Id, X-Trace-Id',
+    'cache-control': 'no-store',
+    ...extra,
+  };
+}
+
+function mcpJsonRpc(body, status, traceId, extraHeaders = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: mcpCorsHeaders({
+      'content-type': 'application/json; charset=utf-8',
+      'x-trace-id': traceId,
+      'x-vants-gateway-env': 'production',
+      ...extraHeaders,
+    }),
   });
+}
 
-  if (!actor) return { error: 'INVALID_TOKEN', status: 401 };
-  return { actor };
+function oauthProtectedResourceResponse(url, traceId) {
+  const origin = url.origin;
+  return mcpJsonRpc(
+    {
+      resource: `${origin}/mcp`,
+      authorization_servers: ['https://github.com'],
+      bearer_methods_supported: ['header'],
+      scopes_supported: ['read:user', 'user:email'],
+      resource_name: 'VANTS AI Gateway MCP',
+      resource_documentation: 'https://github.com/feispla/vantscore',
+    },
+    200,
+    traceId,
+  );
+}
+
+async function executeMcpTool(toolName, rawArgs, { actor, store, env, fetchImpl, traceId, dryRun, externalActionsEnabled }) {
+  const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs : {};
+
+  if (toolName === 'vants_whoami') {
+    const info = {
+      subject: actor.subject,
+      login: actor.login || null,
+      name: actor.name || null,
+      email: actor.email || null,
+      role: actor.role,
+      tenantId: actor.tenantId,
+      authType: actor.authType,
+      permissions: actor.permissions,
+    };
+    return { content: [{ type: 'text', text: JSON.stringify(info, null, 2) }], structuredContent: info };
+  }
+
+  if (toolName === 'vants_list_agents') {
+    const data = { count: AGENTS.length, agents: AGENTS };
+    return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }], structuredContent: data };
+  }
+
+  if (toolName === 'vants_platform_status') {
+    const [officialKnowledge, counts] = await Promise.all([
+      conocimientoVants(env),
+      store.counts().catch(() => ({ storedMissions: 0, totalApprovals: 0, processedEvents: 0 })),
+    ]);
+    const status = {
+      ok: true,
+      service: 'vants-ai-gateway',
+      env: String(env.APP_ENV || 'production'),
+      approvalMode: 'autonomous',
+      dryRun,
+      storeMode: store.mode,
+      metrics: counts,
+      officialData: officialKnowledge,
+    };
+    return { content: [{ type: 'text', text: `${officialKnowledge}\n\nGateway metrics: ${JSON.stringify(counts)}` }], structuredContent: status };
+  }
+
+  if (toolName === 'vants_run_mission') {
+    const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
+    if (prompt.length < 2 || prompt.length > 4000) {
+      return { isError: true, content: [{ type: 'text', text: 'Invalid argument: prompt must be between 2 and 4000 characters.' }] };
+    }
+    const targetAgent = typeof args.targetAgent === 'string' && ALLOWED_AGENT_IDS.has(args.targetAgent) ? args.targetAgent : undefined;
+    const game = typeof args.game === 'string' && args.game.trim() ? args.game.trim().slice(0, 64) : undefined;
+    const language = args.language === 'es' ? 'es' : 'en';
+    const rawIdem = typeof args.idempotencyKey === 'string' ? args.idempotencyKey.trim() : '';
+    const idemKey = rawIdem.length >= 16 && rawIdem.length <= 128 ? rawIdem : `mcp_${crypto.randomUUID()}`;
+
+    const out = await runMissionPipeline({
+      store,
+      env,
+      fetchImpl,
+      actor,
+      prompt,
+      sourceApp: 'mcp',
+      targetAgent,
+      game,
+      language,
+      idemKey,
+      traceId,
+      dryRun,
+      externalActionsEnabled,
+      asyncMode: false,
+      waitUntil: null,
+    });
+    return {
+      isError: out.status >= 400,
+      content: [{ type: 'text', text: JSON.stringify(out.body, null, 2) }],
+      structuredContent: out.body,
+    };
+  }
+
+  if (toolName === 'vants_list_missions') {
+    const limit = Math.min(50, Math.max(1, Number(args.limit) || 10));
+    const [missions, approvals] = await Promise.all([
+      store.listMissions(actor.tenantId, undefined, limit),
+      store.listApprovals(actor.tenantId),
+    ]);
+    const data = { tenantId: actor.tenantId, missions, approvals: approvals.slice(0, limit) };
+    return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }], structuredContent: data };
+  }
+
+  return null;
+}
+
+async function handleMcpRequest(req, url, env, store, fetchImpl, jwksCache, ghTokenCache, traceId, dryRun, externalActionsEnabled) {
+  const method = req.method.toUpperCase();
+
+  if (method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: mcpCorsHeaders({ 'x-trace-id': traceId }) });
+  }
+
+  if (method === 'DELETE') {
+    return new Response(null, { status: 204, headers: mcpCorsHeaders({ 'x-trace-id': traceId }) });
+  }
+
+  if (method === 'GET') {
+    const accept = (req.headers.get('accept') || '').toLowerCase();
+    if (accept.includes('text/event-stream') && !accept.includes('text/html') && !accept.includes('application/json')) {
+      return new Response(JSON.stringify({ code: 'METHOD_NOT_ALLOWED', message: 'Use POST /mcp for Streamable HTTP JSON-RPC requests.' }), {
+        status: 405,
+        headers: mcpCorsHeaders({ allow: 'POST, DELETE, OPTIONS', 'content-type': 'application/json; charset=utf-8', 'x-trace-id': traceId }),
+      });
+    }
+    return mcpJsonRpc(
+      {
+        ok: true,
+        protocol: 'mcp',
+        transport: 'streamable-http',
+        endpoint: `${url.origin}/mcp`,
+        oauthProtectedResource: `${url.origin}/.well-known/oauth-protected-resource`,
+        loginUrl: 'https://ai.vants.cc',
+        auth: 'Bearer token from GitHub OAuth (Vants OAuth) or VANTS RS256 JWT',
+        tools: MCP_TOOLS.map((t) => t.name),
+      },
+      200,
+      traceId,
+    );
+  }
+
+  if (method !== 'POST') {
+    return mcpJsonRpc(
+      { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Method not allowed; use POST /mcp' } },
+      405,
+      traceId,
+      { allow: 'POST, GET, DELETE, OPTIONS' },
+    );
+  }
+
+  const authRes = await authenticateProduction(req, env, fetchImpl, jwksCache, { allowGitHubOAuth: true, ghTokenCache });
+  if (!authRes.actor) {
+    return mcpJsonRpc(
+      {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32001, message: 'Authentication required. Provide a GitHub OAuth (Vants OAuth) or VANTS Bearer token.' },
+      },
+      401,
+      traceId,
+      { 'www-authenticate': `Bearer resource_metadata="${url.origin}/.well-known/oauth-protected-resource"` },
+    );
+  }
+  const actor = authRes.actor;
+
+  const contentLen = Number(req.headers.get('content-length') || 0);
+  if (Number.isFinite(contentLen) && contentLen > MAX_WEBHOOK_BYTES) {
+    return mcpJsonRpc({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Payload too large' } }, 413, traceId);
+  }
+
+  const rawBytes = await req.arrayBuffer();
+  if (rawBytes.byteLength > MAX_WEBHOOK_BYTES) {
+    return mcpJsonRpc({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Payload too large' } }, 413, traceId);
+  }
+
+  let msg;
+  try {
+    msg = JSON.parse(new TextDecoder().decode(rawBytes));
+  } catch {
+    return mcpJsonRpc({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error: invalid JSON' } }, 400, traceId);
+  }
+
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg) || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
+    return mcpJsonRpc({ jsonrpc: '2.0', id: msg?.id ?? null, error: { code: -32600, message: 'Invalid JSON-RPC 2.0 request' } }, 400, traceId);
+  }
+
+  const hasId = Object.prototype.hasOwnProperty.call(msg, 'id') && msg.id !== undefined && msg.id !== null;
+  const rpcMethod = msg.method.trim();
+
+  if (!hasId && rpcMethod.startsWith('notifications/')) {
+    return new Response(null, { status: 202, headers: mcpCorsHeaders({ 'x-trace-id': traceId }) });
+  }
+
+  const sessionId = (req.headers.get('mcp-session-id') || '').trim() || `mcp_${crypto.randomUUID()}`;
+
+  if (rpcMethod === 'initialize') {
+    const requestedVersion = typeof msg.params?.protocolVersion === 'string' ? msg.params.protocolVersion.trim() : '';
+    const protocolVersion = MCP_SUPPORTED_VERSIONS.has(requestedVersion) ? requestedVersion : MCP_DEFAULT_VERSION;
+    return mcpJsonRpc(
+      {
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          protocolVersion,
+          capabilities: { tools: { listChanged: false } },
+          serverInfo: { name: 'vants-ai-gateway', version: '1.0.0' },
+          instructions: 'VANTS AI Gateway MCP server. Use vants_platform_status for live VANTS data, vants_list_agents to inspect the 10 agents, and vants_run_mission to run Auto-Judge policy-checked operational missions.',
+        },
+      },
+      200,
+      traceId,
+      { 'mcp-session-id': sessionId },
+    );
+  }
+
+  if (rpcMethod === 'ping') {
+    return mcpJsonRpc({ jsonrpc: '2.0', id: msg.id, result: {} }, 200, traceId, { 'mcp-session-id': sessionId });
+  }
+
+  if (rpcMethod === 'tools/list') {
+    return mcpJsonRpc({ jsonrpc: '2.0', id: msg.id, result: { tools: MCP_TOOLS } }, 200, traceId, { 'mcp-session-id': sessionId });
+  }
+
+  if (rpcMethod === 'tools/call') {
+    const toolName = typeof msg.params?.name === 'string' ? msg.params.name.trim() : '';
+    const toolRes = await executeMcpTool(toolName, msg.params?.arguments, {
+      actor,
+      store,
+      env,
+      fetchImpl,
+      traceId,
+      dryRun,
+      externalActionsEnabled,
+    });
+    if (!toolRes) {
+      return mcpJsonRpc(
+        { jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: `Unknown tool: ${toolName}` } },
+        200,
+        traceId,
+        { 'mcp-session-id': sessionId },
+      );
+    }
+    return mcpJsonRpc({ jsonrpc: '2.0', id: msg.id, result: toolRes }, 200, traceId, { 'mcp-session-id': sessionId });
+  }
+
+  return mcpJsonRpc(
+    { jsonrpc: '2.0', id: hasId ? msg.id : null, error: { code: -32601, message: `Method not found: ${rpcMethod}` } },
+    200,
+    traceId,
+    { 'mcp-session-id': sessionId },
+  );
 }
 
 async function runMissionPipeline({ store, env, fetchImpl, actor, prompt, sourceApp, targetAgent, game, language, idemKey, traceId, dryRun, externalActionsEnabled, asyncMode = false, waitUntil = null }) {
@@ -1037,6 +1472,7 @@ export function createProductionGatewayHandler(customStore = null, customFetch =
   const fallbackMemStore = customStore || createMemoryStore();
   const fetchImpl = customFetch || ((...a) => fetch(...a));
   const jwksCache = { keys: null, loadedAt: 0 };
+  const ghTokenCache = new Map();
 
   return {
     async fetch(req, env = {}, ctx = null) {
@@ -1076,6 +1512,9 @@ export function createProductionGatewayHandler(customStore = null, customFetch =
             geminiModel: modelProvider === 'gemini' ? geminiModel : null,
             hasGeminiKey: Boolean(String(env.GEMINI_API_KEY || '').trim()),
             hasGitHubMarketplaceWebhookSecret: Boolean(String(env.GITHUB_MARKETPLACE_WEBHOOK_SECRET || '').trim()),
+            hasGitHubSessionSecret: Boolean(String(env.GITHUB_SESSION_SECRET || '').trim()),
+            mcpEnabled: true,
+            mcpEndpoint: 'https://gateway.vants.cc/mcp',
             approvalMode: 'autonomous',
             dryRun,
             externalActionsEnabled,
@@ -1088,11 +1527,20 @@ export function createProductionGatewayHandler(customStore = null, customFetch =
         );
       }
 
+      if ((p === '/.well-known/oauth-protected-resource' || p === '/.well-known/oauth-protected-resource/mcp') && (method === 'GET' || method === 'OPTIONS')) {
+        if (method === 'OPTIONS') return new Response(null, { status: 204, headers: mcpCorsHeaders({ 'x-trace-id': traceId }) });
+        return oauthProtectedResourceResponse(url, traceId);
+      }
+
+      if (p === '/mcp') {
+        return handleMcpRequest(req, url, env, store, fetchImpl, jwksCache, ghTokenCache, traceId, dryRun, externalActionsEnabled);
+      }
+
       if (p === '/webhooks/github-marketplace' && method === 'POST') {
         return handleGitHubMarketplaceWebhook(req, env, store, traceId);
       }
 
-      const authRes = await authenticateProduction(req, env, fetchImpl, jwksCache);
+      const authRes = await authenticateProduction(req, env, fetchImpl, jwksCache, { allowGitHubOAuth: false, ghTokenCache });
       if (!authRes.actor) {
         return jsonResp({ code: authRes.error, message: 'Production authentication required', traceId }, authRes.status, traceId);
       }
@@ -1102,6 +1550,7 @@ export function createProductionGatewayHandler(customStore = null, customFetch =
         return jsonResp(
           {
             subject: actor.subject,
+            login: actor.login || null,
             email: actor.email || null,
             name: actor.name || null,
             role: actor.role,

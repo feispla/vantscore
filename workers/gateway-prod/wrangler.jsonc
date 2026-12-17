@@ -37,6 +37,7 @@
     "EXTERNAL_ACTIONS_ENABLED": "true",
     "GEMINI_MODEL": "gemini-flash-lite-latest",
     "MODEL_PROVIDER": "gemini",
+    "OWNER_GITHUB_LOGINS": "feispla",
     "VANTS_AUTH_AUDIENCE": "https://api.vants.app",
     "VANTS_AUTH_ISSUER": "https://vants.cc",
     "VANTS_AUTH_JWKS_URL": "https://vants.cc/.well-known/jwks.json",

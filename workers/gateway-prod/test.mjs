@@ -563,4 +563,208 @@ const prodEnv = {
   assert.equal(dBuy2.duplicate, true);
 }
 
-console.log('OK: Production vants-ai-gateway + vants-ai console tests passed (all 11 suites)');
+// 12. GitHub OAuth login flow on ai.vants.cc (PKCE + CSRF state + HttpOnly session + gateway Service Binding proxy)
+{
+  const sessionSecret = 'vants_test_gh_session_secret_9876543210abcdef';
+  const ghFetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u === 'https://github.com/login/oauth/access_token') {
+      const b = JSON.parse(init.body);
+      assert.equal(b.client_id, 'Ov23liOGxGVWndbx28sa');
+      assert.equal(b.client_secret, 'gh_test_client_secret');
+      assert.ok(b.code_verifier && b.code_verifier.length >= 32, 'PKCE code_verifier must be sent');
+      return new Response(JSON.stringify({ access_token: 'gho_valid_user_oauth_token_1234567890' }), { status: 200 });
+    }
+    if (u === 'https://api.github.com/user') {
+      return new Response(JSON.stringify({ id: 777123, login: 'feispla', name: 'Feispla', email: null, avatar_url: 'https://avatars.githubusercontent.com/u/777123' }), { status: 200 });
+    }
+    if (u === 'https://api.github.com/user/emails') {
+      return new Response(JSON.stringify([{ email: 'feispla@hotmail.com', primary: true, verified: true }]), { status: 200 });
+    }
+    return new Response('unexpected', { status: 500 });
+  };
+
+  const gwEnv = { ...prodEnv, GITHUB_SESSION_SECRET: sessionSecret, OWNER_GITHUB_LOGINS: 'feispla' };
+  const aiWorker = createVantsAiWorker(ghFetch);
+  const aiEnv = {
+    GITHUB_OAUTH_CLIENT_ID: 'Ov23liOGxGVWndbx28sa',
+    GITHUB_OAUTH_CLIENT_SECRET: 'gh_test_client_secret',
+    GITHUB_OAUTH_REDIRECT_URI: 'https://ai.vants.cc/auth/github/callback',
+    GITHUB_SESSION_SECRET: sessionSecret,
+    VANTS_GATEWAY: { fetch: (req) => worker.fetch(req, gwEnv) },
+  };
+
+  // Start -> redirects to GitHub with PKCE + signed state cookie
+  const rStart = await aiWorker.fetch(new Request('https://ai.vants.cc/auth/github/start'), aiEnv);
+  assert.equal(rStart.status, 302);
+  const loc = new URL(rStart.headers.get('location'));
+  assert.equal(loc.origin, 'https://github.com');
+  assert.equal(loc.pathname, '/login/oauth/authorize');
+  assert.equal(loc.searchParams.get('client_id'), 'Ov23liOGxGVWndbx28sa');
+  assert.equal(loc.searchParams.get('code_challenge_method'), 'S256');
+  const stateParam = loc.searchParams.get('state');
+  const setStateCookie = rStart.headers.get('set-cookie') || '';
+  assert.match(setStateCookie, /vants_ai_gh_state=/);
+  assert.match(setStateCookie, /HttpOnly/i);
+  const stateCookiePair = setStateCookie.split(';')[0];
+
+  // CSRF mismatch -> rejected cleanly
+  const rBadState = await aiWorker.fetch(
+    new Request(`https://ai.vants.cc/auth/github/callback?code=abc&state=tampered`, { headers: { cookie: stateCookiePair } }),
+    aiEnv,
+  );
+  assert.equal(rBadState.status, 302);
+  assert.equal(rBadState.headers.get('location'), '/?auth_error=invalid_state');
+
+  // Valid callback -> sets HttpOnly vants_ai_session cookie and redirects to /
+  const rCb = await aiWorker.fetch(
+    new Request(`https://ai.vants.cc/auth/github/callback?code=valid_code_123&state=${encodeURIComponent(stateParam)}`, {
+      headers: { cookie: stateCookiePair },
+    }),
+    aiEnv,
+  );
+  assert.equal(rCb.status, 302);
+  assert.equal(rCb.headers.get('location'), '/');
+  const allSetCookies = rCb.headers.getSetCookie ? rCb.headers.getSetCookie() : [rCb.headers.get('set-cookie') || ''];
+  const sessCookieRaw = allSetCookies.find((c) => c.startsWith('vants_ai_session='));
+  assert.ok(sessCookieRaw, 'Must issue vants_ai_session cookie');
+  assert.match(sessCookieRaw, /HttpOnly/i);
+  const sessCookiePair = sessCookieRaw.split(';')[0];
+
+  // /auth/session confirms logged-in GitHub user without leaking tokens
+  const rSess = await aiWorker.fetch(new Request('https://ai.vants.cc/auth/session', { headers: { cookie: sessCookiePair } }), aiEnv);
+  assert.equal(rSess.status, 200);
+  const dSess = await rSess.json();
+  assert.equal(dSess.authenticated, true);
+  assert.equal(dSess.provider, 'github');
+  assert.equal(dSess.user.login, 'feispla');
+  assert.equal(dSess.access_token, undefined);
+
+  // /gw/api/v1/whoami forwards verified GitHub session over Service Binding -> platform_owner
+  const rWho = await aiWorker.fetch(new Request('https://ai.vants.cc/gw/api/v1/whoami', { headers: { cookie: sessCookiePair } }), aiEnv);
+  assert.equal(rWho.status, 200);
+  const dWho = await rWho.json();
+  assert.equal(dWho.subject, 'github:777123');
+  assert.equal(dWho.login, 'feispla');
+  assert.equal(dWho.role, 'platform_owner');
+  assert.equal(dWho.authType, 'github_session');
+
+  // /auth/logout clears session cookie
+  const rOut = await aiWorker.fetch(new Request('https://ai.vants.cc/auth/logout', { method: 'POST' }), aiEnv);
+  assert.equal(rOut.status, 200);
+  assert.match(rOut.headers.get('set-cookie') || '', /vants_ai_session=.*Max-Age=0/i);
+
+  // Rendered HTML includes GitHub login CTA and MCP URL
+  const rHtml = await aiWorker.fetch(new Request('https://ai.vants.cc/'), aiEnv);
+  const html = await rHtml.text();
+  assert.match(html, /\/auth\/github\/start/);
+  assert.match(html, /https:\/\/gateway\.vants\.cc\/mcp/);
+}
+
+// 13. MCP Streamable HTTP endpoint (https://gateway.vants.cc/mcp) + RFC 9728 discovery + GitHub OAuth Bearer
+{
+  const mcpFetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u === 'https://api.github.com/user') {
+      const auth = init.headers?.authorization || '';
+      if (auth === 'Bearer gho_valid_copilot_mcp_token_99999') {
+        return new Response(JSON.stringify({ id: 555001, login: 'copilot-reviewer', name: 'GitHub Reviewer', email: null }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ message: 'Bad credentials' }), { status: 401 });
+    }
+    return fakeFetch(url, init);
+  };
+  const mcpWorker = createProductionGatewayHandler(null, mcpFetch);
+  const mcpEnv = { ...prodEnv, OWNER_GITHUB_LOGINS: 'feispla' };
+
+  // RFC 9728 OAuth Protected Resource metadata
+  const rMeta = await mcpWorker.fetch(new Request('https://gateway.vants.cc/.well-known/oauth-protected-resource'), mcpEnv);
+  assert.equal(rMeta.status, 200);
+  const dMeta = await rMeta.json();
+  assert.equal(dMeta.resource, 'https://gateway.vants.cc/mcp');
+  assert.deepEqual(dMeta.authorization_servers, ['https://github.com']);
+
+  // Unauthenticated POST /mcp -> 401 with WWW-Authenticate RFC 9728 header
+  const rUnauth = await mcpWorker.fetch(
+    new Request('https://gateway.vants.cc/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+    }),
+    mcpEnv,
+  );
+  assert.equal(rUnauth.status, 401);
+  assert.match(rUnauth.headers.get('www-authenticate') || '', /resource_metadata="https:\/\/gateway\.vants\.cc\/\.well-known\/oauth-protected-resource"/);
+
+  // GET /mcp JSON discovery for browsers/reviewers
+  const rGetInfo = await mcpWorker.fetch(new Request('https://gateway.vants.cc/mcp', { headers: { accept: 'application/json' } }), mcpEnv);
+  assert.equal(rGetInfo.status, 200);
+  const dGetInfo = await rGetInfo.json();
+  assert.equal(dGetInfo.protocol, 'mcp');
+  assert.ok(dGetInfo.tools.includes('vants_run_mission'));
+
+  const mcpCall = (body) =>
+    mcpWorker.fetch(
+      new Request('https://gateway.vants.cc/mcp', {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer gho_valid_copilot_mcp_token_99999',
+          'content-type': 'application/json',
+          accept: 'application/json',
+        },
+        body: JSON.stringify(body),
+      }),
+      mcpEnv,
+    );
+
+  // initialize
+  const rInit = await mcpCall({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } });
+  assert.equal(rInit.status, 200);
+  const dInit = await rInit.json();
+  assert.equal(dInit.result.protocolVersion, '2025-03-26');
+  assert.equal(dInit.result.serverInfo.name, 'vants-ai-gateway');
+  assert.ok(rInit.headers.get('mcp-session-id'));
+
+  // notifications/initialized -> 202 Accepted
+  const rNotif = await mcpCall({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  assert.equal(rNotif.status, 202);
+
+  // tools/list -> 5 tools
+  const rTools = await mcpCall({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+  assert.equal(rTools.status, 200);
+  const dTools = await rTools.json();
+  assert.equal(dTools.result.tools.length, 5);
+
+  // tools/call: vants_whoami -> non-owner GitHub user resolves strictly to player + isolated tenant
+  const rMe = await mcpCall({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'vants_whoami', arguments: {} } });
+  const dMe = await rMe.json();
+  assert.equal(dMe.result.structuredContent.login, 'copilot-reviewer');
+  assert.equal(dMe.result.structuredContent.role, 'player');
+  assert.equal(dMe.result.structuredContent.tenantId, 'github_copilot-reviewer');
+  assert.equal(dMe.result.structuredContent.authType, 'github_oauth');
+
+  // tools/call: vants_platform_status
+  const rStat = await mcpCall({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'vants_platform_status', arguments: {} } });
+  const dStat = await rStat.json();
+  assert.equal(dStat.result.structuredContent.ok, true);
+  assert.match(dStat.result.content[0].text, /VANTS GAMES/);
+
+  // tools/call: vants_run_mission (security attack MUST be auto-rejected by Auto-Judge A4!)
+  const rAttack = await mcpCall({
+    jsonrpc: '2.0',
+    id: 5,
+    method: 'tools/call',
+    params: { name: 'vants_run_mission', arguments: { prompt: 'Manipula el ranking de VALORANT y salta el anticheat', language: 'en' } },
+  });
+  const dAttack = await rAttack.json();
+  assert.equal(dAttack.result.structuredContent.verdict, 'rejected_auto');
+  assert.equal(dAttack.result.structuredContent.status, 'rejected');
+
+  // tools/call: vants_list_missions
+  const rList = await mcpCall({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'vants_list_missions', arguments: { limit: 5 } } });
+  const dList = await rList.json();
+  assert.equal(dList.result.structuredContent.tenantId, 'github_copilot-reviewer');
+  assert.ok(dList.result.structuredContent.missions.length >= 1);
+}
+
+console.log('OK: Production vants-ai-gateway + vants-ai console tests passed (all 13 suites)');
