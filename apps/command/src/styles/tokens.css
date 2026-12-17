@@ -1,0 +1,124 @@
+@import "tailwindcss";
+
+:root {
+  --bg-main: #090909;
+  --bg-panel: #111111;
+  --bg-elevated: #181818;
+  --vants-red: #E52332;
+  --vants-red-dark: #801923;
+  --text-primary: #F5F5F5;
+  --text-secondary: #929292;
+  --status-ok: #28C781;
+  --status-warn: #F0AE43;
+  --status-err: #EF4444;
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background-color: var(--bg-main);
+  color: var(--text-primary);
+  font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-mono-tech {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.cmd-panel {
+  background-color: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+}
+
+.cmd-elevated {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+}
+
+.cmd-input {
+  background-color: #0B0B0C;
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  border-radius: 8px;
+  transition: border-color 0.15s ease;
+}
+
+.cmd-input:focus {
+  outline: none;
+  border-color: var(--vants-red);
+}
+
+.cmd-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  border-radius: 7px;
+  padding: 7px 12px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.cmd-btn:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background-color: #202022;
+}
+
+.cmd-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.cmd-btn-primary {
+  background-color: var(--vants-red);
+  border-color: var(--vants-red);
+  color: #ffffff;
+}
+
+.cmd-btn-primary:hover:not(:disabled) {
+  background-color: #cf1d2b;
+  border-color: #cf1d2b;
+}
+
+.cmd-btn-danger {
+  background-color: rgba(239, 68, 68, 0.12);
+  border-color: rgba(239, 68, 68, 0.35);
+  color: #fca5a5;
+}
+
+.cmd-btn-ok {
+  background-color: rgba(40, 199, 129, 0.12);
+  border-color: rgba(40, 199, 129, 0.35);
+  color: #6ee7b7;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #090909;
+}
+::-webkit-scrollbar-thumb {
+  background: #242428;
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #36363c;
+}

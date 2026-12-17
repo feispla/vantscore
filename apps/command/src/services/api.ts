@@ -1,0 +1,97 @@
+import type {
+  AgentRecord,
+  AnalyticsOverviewResponse,
+  ApprovalRecord,
+  AuditLogRecord,
+  IntegrationRecord,
+  MemoryEntry,
+  MissionRecord,
+  OrchestratorGraphResponse,
+  PreviewActor,
+  SecurityAuditResponse,
+  SystemHealthResponse,
+  WorkflowNode,
+  WorkflowRecord,
+  WorkflowRunRecord,
+} from '../types/command';
+
+export const PREVIEW_TOKENS = [
+  { id: 'preview-owner-token', label: 'Owner (platform_owner · A0–A4)', role: 'platform_owner' },
+  { id: 'preview-operator-token', label: 'Operator (org_owner · A0–A3)', role: 'org_owner' },
+  { id: 'preview-player-token', label: 'Player (read-only · A0–A1)', role: 'player' },
+] as const;
+
+export class ApiError extends Error {
+  status: number;
+  code: string;
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function req<T>(token: string, path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers || {});
+  headers.set('Accept', 'application/json');
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+  if (init.body !== undefined && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  const res = await fetch(path, { ...init, headers });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new ApiError(res.status, data?.code || `HTTP_${res.status}`, data?.message || `Request failed (${res.status})`);
+  }
+  return data as T;
+}
+
+export function createCommandApi(token: string) {
+  return {
+    whoami: () => req<PreviewActor>(token, '/api/v1/whoami'),
+    systemHealth: () => req<SystemHealthResponse>(token, '/api/v1/system/health'),
+    listAgents: () => req<{ count: number; agents: AgentRecord[] }>(token, '/api/v1/agents'),
+    getAgent: (id: string) =>
+      req<{ agent: AgentRecord; tasks: MissionRecord[]; logs: AuditLogRecord[]; memories: MemoryEntry[] }>(token, `/api/v1/agents/${id}`),
+    updateAgent: (id: string, patch: { model?: string; instructions?: string; enabled?: boolean; tools?: string[] }) =>
+      req<{ ok: boolean; agent: AgentRecord }>(token, `/api/v1/agents/${id}`, { method: 'PATCH', body: JSON.stringify(patch) }),
+    agentAction: (id: string, action: 'start' | 'stop' | 'restart' | 'enable' | 'disable') =>
+      req<{ ok: boolean; action: string; agent: AgentRecord }>(token, `/api/v1/agents/${id}/actions`, { method: 'POST', body: JSON.stringify({ action }) }),
+    listMissions: (limit = 50) => req<{ missions: MissionRecord[] }>(token, `/api/v1/missions?limit=${limit}`),
+    createMission: (payload: { objective: string; targetAgent?: string; priority?: string; game?: string; language?: 'es' | 'en' }) => {
+      const idem = `cmd_${crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}_00000000`}`;
+      return req<MissionRecord>(token, '/api/v1/missions', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idem },
+        body: JSON.stringify({ ...payload, sourceApp: 'command' }),
+      });
+    },
+    getMission: (id: string) => req<{ mission: MissionRecord; approvals: ApprovalRecord[]; audit: AuditLogRecord[] }>(token, `/api/v1/missions/${id}`),
+    cancelMission: (id: string) => req<{ ok: boolean; mission: MissionRecord }>(token, `/api/v1/missions/${id}/cancel`, { method: 'POST' }),
+    orchestratorGraph: () => req<OrchestratorGraphResponse>(token, '/api/v1/orchestrator/graph'),
+    listWorkflows: () => req<{ workflows: WorkflowRecord[]; runs: WorkflowRunRecord[] }>(token, '/api/v1/workflows'),
+    createWorkflow: (payload: { name: string; description: string; triggerType: string; nodes: WorkflowNode[] }) =>
+      req<{ ok: boolean; workflow: WorkflowRecord }>(token, '/api/v1/workflows', { method: 'POST', body: JSON.stringify(payload) }),
+    updateWorkflow: (id: string, patch: Partial<Pick<WorkflowRecord, 'name' | 'description' | 'enabled' | 'nodes'>>) =>
+      req<{ ok: boolean; workflow: WorkflowRecord }>(token, `/api/v1/workflows/${id}`, { method: 'PATCH', body: JSON.stringify(patch) }),
+    runWorkflow: (id: string) => req<{ ok: boolean; run: WorkflowRunRecord }>(token, `/api/v1/workflows/${id}/run`, { method: 'POST' }),
+    searchMemory: (category?: string, q?: string) => {
+      const sp = new URLSearchParams();
+      if (category) sp.set('category', category);
+      if (q) sp.set('q', q);
+      return req<{ entries: MemoryEntry[] }>(token, `/api/v1/memory/search?${sp.toString()}`);
+    },
+    createMemory: (payload: { category: string; agentId?: string | null; title: string; content: string; tags: string[] }) =>
+      req<{ ok: boolean; entry: MemoryEntry }>(token, '/api/v1/memory', { method: 'POST', body: JSON.stringify(payload) }),
+    listIntegrations: () => req<{ env: string; dryRun: boolean; externalActionsEnabled: boolean; integrations: IntegrationRecord[] }>(token, '/api/v1/integrations'),
+    testIntegration: (id: string) =>
+      req<{ ok: boolean; integrationId: string; status: string; message: string; checkedAt: string }>(token, `/api/v1/integrations/${id}/test`, { method: 'POST' }),
+    securityAudit: () => req<SecurityAuditResponse>(token, '/api/v1/security/audit'),
+    decideApproval: (approvalId: string, decision: 'approve' | 'reject', note?: string) =>
+      req<{ ok: boolean; approval: ApprovalRecord; dryRun: boolean }>(token, `/api/v1/approvals/${approvalId}/decision`, {
+        method: 'POST',
+        body: JSON.stringify({ decision, note }),
+      }),
+    analyticsOverview: () => req<AnalyticsOverviewResponse>(token, '/api/v1/analytics/overview'),
+  };
+}
